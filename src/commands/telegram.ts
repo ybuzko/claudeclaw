@@ -91,6 +91,10 @@ interface TelegramMessage {
   message_id: number;
   /** Set by the split-message coalescer: ids of the later parts merged into this one. */
   mergedMessageIds?: number[];
+  /** Telegram album id: every item of a multi-photo send carries the same value. */
+  media_group_id?: string;
+  /** Set by the album coalescer: the album's other items, merged into this one. */
+  albumMessages?: TelegramMessage[];
   from?: TelegramUser;
   reply_to_message?: { message_id?: number; from?: TelegramUser; text?: string; caption?: string };
   quote?: { text?: string };
@@ -1255,7 +1259,39 @@ function flushSplit(key: string): void {
   runHandler({ ...p.first, text: p.parts.join("\n"), mergedMessageIds: p.ids });
 }
 
+// --- Album coalescing ---
+// An album (several photos sent together) arrives as one message per item sharing a
+// media_group_id, within about a second. Buffer until the group goes quiet, then run
+// a single turn with every image. The caption-bearing item is the base message, so
+// its text and entities (mentions, commands) drive the turn.
+const ALBUM_WAIT_MS = 1500;
+const pendingAlbums = new Map<string, { items: TelegramMessage[]; timer: ReturnType<typeof setTimeout> }>();
+
+function flushAlbum(key: string): void {
+  const a = pendingAlbums.get(key);
+  if (!a) return;
+  pendingAlbums.delete(key);
+  clearTimeout(a.timer);
+  const items = [...a.items].sort((x, y) => x.message_id - y.message_id);
+  const base = items.find((i) => (i.caption ?? i.text ?? "").trim()) ?? items[0];
+  const rest = items.filter((i) => i !== base);
+  console.log(`[Telegram] merged album of ${items.length} items`);
+  runHandler({ ...base, albumMessages: rest, mergedMessageIds: rest.map((i) => i.message_id) });
+}
+
 function dispatchIncoming(m: TelegramMessage): void {
+  if (m.media_group_id) {
+    const akey = `${m.chat.id}:${m.message_thread_id ?? 0}:${m.media_group_id}`;
+    const album = pendingAlbums.get(akey);
+    if (album) {
+      album.items.push(m);
+      clearTimeout(album.timer);
+      album.timer = setTimeout(() => flushAlbum(akey), ALBUM_WAIT_MS);
+    } else {
+      pendingAlbums.set(akey, { items: [m], timer: setTimeout(() => flushAlbum(akey), ALBUM_WAIT_MS) });
+    }
+    return;
+  }
   const key = splitKey(m);
   const pending = pendingSplits.get(key);
   if (pending) {
@@ -1292,7 +1328,12 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   const chatType = message.chat.type;
   const isPrivate = chatType === "private";
   const isGroup = chatType === "group" || chatType === "supergroup";
-  const hasImage = Boolean((message.photo && message.photo.length > 0) || isImageDocument(message.document));
+  const isImageItem = (m: TelegramMessage) => Boolean((m.photo && m.photo.length > 0) || isImageDocument(m.document));
+  const albumItems = [message, ...(message.albumMessages ?? [])].sort((x, y) => x.message_id - y.message_id);
+  const imageItems = albumItems.filter(isImageItem);
+  // Album items that are neither images nor the base message (e.g. videos) aren't fetched.
+  const skippedAlbumItems = albumItems.filter((m) => m !== message && !isImageItem(m)).length;
+  const hasImage = imageItems.length > 0;
   const hasVoice = Boolean(message.voice || message.audio || isAudioDocument(message.document));
   const hasDocument = Boolean(message.document && isDocumentAttachment(message.document));
   const hasMedia = Boolean(message.video || message.animation || message.sticker || message.video_note);
@@ -1734,12 +1775,16 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
 
   try {
     await sendTyping(config.token, chatId, threadId);
-    let imagePath: string | null = null;
+    const imagePaths: string[] = [];
     let voicePath: string | null = null;
     let voiceTranscript: string | null = null;
     if (hasImage) {
       try {
-        imagePath = await downloadImageFromMessage(config.token, message);
+        const results = await Promise.allSettled(imageItems.map((m) => downloadImageFromMessage(config.token, m)));
+        for (const r of results) {
+          if (r.status === "fulfilled" && r.value) imagePaths.push(r.value);
+          else if (r.status === "rejected") console.error(`[Telegram] Failed to download image for ${label}: ${r.reason instanceof Error ? r.reason.message : r.reason}`);
+        }
       } catch (err) {
         console.error(`[Telegram] Failed to download image for ${label}: ${err instanceof Error ? err.message : err}`);
       }
@@ -1822,10 +1867,20 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     } else if (text.trim()) {
       promptParts.push(`Message: ${wrapUntrusted("user-message", text)}`);
     }
-    if (imagePath) {
-      promptParts.push(`Image path: ${imagePath}`);
+    if (imagePaths.length === 1) {
+      promptParts.push(`Image path: ${imagePaths[0]}`);
       promptParts.push("The user attached an image. Inspect this image file directly before answering.");
-    } else if (hasImage) {
+    } else if (imagePaths.length > 1) {
+      promptParts.push(`Image paths (album of ${imageItems.length}, in send order):\n${imagePaths.map((p) => `- ${p}`).join("\n")}`);
+      promptParts.push("The user sent these images together as one album. Inspect every image file directly before answering.");
+      if (imagePaths.length < imageItems.length) {
+        promptParts.push(`${imageItems.length - imagePaths.length} of the album's images failed to download; mention that.`);
+      }
+    }
+    if (skippedAlbumItems > 0) {
+      promptParts.push(`The album also contained ${skippedAlbumItems} non-image item(s) (e.g. video) that were not downloaded; tell the user to send those separately if they matter.`);
+    }
+    if (imagePaths.length === 0 && hasImage) {
       promptParts.push("The user attached an image, but downloading it failed. Respond and ask them to resend.");
     }
     if (voiceTranscript) {
