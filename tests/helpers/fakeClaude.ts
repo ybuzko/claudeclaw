@@ -1,0 +1,60 @@
+#!/usr/bin/env bun
+/**
+ * Stands in for the `claude` binary: appends a turn to the session's transcript and prints the
+ * matching stream-json. The prompt picks the behaviour:
+ *   "wait"  hold the turn (after its first tool call) until the file `release` exists in the cwd
+ *   "boom"  exit with an error before anything is written
+ * FAKE_STEP_MS pauses between the steps, for watching a turn stream in a browser.
+ */
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+const after = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
+const prompt = after("-p") ?? "";
+const session = after("--resume") ?? crypto.randomUUID();
+appendFileSync(join(process.cwd(), "claude-calls.jsonl"), JSON.stringify({ prompt, session, model: after("--model") ?? null }) + "\n");
+
+const out = (o: unknown) => console.log(JSON.stringify(o));
+if (/\bboom\b/.test(prompt)) {
+  console.error("fake failure");
+  process.exit(3);
+}
+
+const dir = join(process.env.CLAUDE_CONFIG_DIR!, "projects", process.cwd().replace(/[^a-zA-Z0-9]/g, "-"));
+mkdirSync(dir, { recursive: true });
+const file = join(dir, session + ".jsonl");
+const write = (type: string, message: unknown) =>
+  appendFileSync(file, JSON.stringify({ type, uuid: crypto.randomUUID(), sessionId: session, cwd: process.cwd(), isSidechain: false, timestamp: new Date().toISOString(), message }) + "\n");
+const step = () => Bun.sleep(Number(process.env.FAKE_STEP_MS) || 0);
+let n = 0;
+const assistant = (block: unknown, id = "msg_" + session.slice(0, 6) + Date.now() + n++) => {
+  const message = { id, role: "assistant", model: "fake", content: [block], usage: { input_tokens: 1, output_tokens: 1 } };
+  write("assistant", message);
+  out({ type: "assistant", message, session_id: session });
+};
+const tool = async (name: string, input: unknown, result: string) => {
+  const id = "toolu_" + crypto.randomUUID().slice(0, 8);
+  assistant({ type: "tool_use", id, name, input });
+  await step();
+  const message = { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: result }] };
+  write("user", message);
+  out({ type: "user", message, session_id: session });
+};
+
+out({ type: "system", subtype: "init", session_id: session });
+write("user", { role: "user", content: prompt });
+await step();
+assistant({ type: "thinking", thinking: "The question is short, so a quick look at the files is enough.", signature: "x" });
+await step();
+assistant({ type: "text", text: "Let me check." });
+await step();
+await tool("Bash", { command: "ls -la", description: "List files" }, "total 3\nREADME.md\nsrc");
+while (/\bwait\b/.test(prompt) && !existsSync(join(process.cwd(), "release"))) await Bun.sleep(20);
+await step();
+await tool("Read", { file_path: "/work/README.md" }, "# Title\ntext");
+await step();
+const last = prompt.replace(/<\/?untrusted[^>]*>/g, "").trim().split("\n").pop() ?? "";
+const reply = "echo: " + last.replace(/^Message: /, "");
+assistant({ type: "text", text: reply });
+out({ type: "result", subtype: "success", is_error: false, result: reply, session_id: session, usage: { input_tokens: 1, output_tokens: 1 } });

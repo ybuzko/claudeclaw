@@ -41,9 +41,22 @@ export interface ReadTranscriptOptions {
   chunkBytes?: number;
   /** A single line longer than this is skipped instead of parsed. Default 64 MB. */
   maxLineBytes?: number;
+  /** Parser for lines of the main transcript (the Chats view turns prompts and replies into messages). */
+  parseMain?: LineParser;
+  /**
+   * Follow: forget subagent files that are fully read and idle for this long, and take only events
+   * newer than the resulting `since` from files met later. Keeps a long follow's cursor small.
+   */
+  forgetIdleMs?: number;
 }
 
-const DEFAULTS: Required<ReadTranscriptOptions> = {
+/** Events of one line; `start` is the byte offset of its first byte in the file. */
+export type LineParser = (line: Buffer, start: number) => LiveEvent[];
+
+type Defaulted = Exclude<keyof ReadTranscriptOptions, "parseMain" | "forgetIdleMs">;
+type ReaderOptions = Required<Pick<ReadTranscriptOptions, Defaulted>> & Pick<ReadTranscriptOptions, "parseMain" | "forgetIdleMs">;
+
+const DEFAULTS: Required<Pick<ReadTranscriptOptions, Defaulted>> = {
   initialEvents: 80,
   initialBytes: 16 * 1024 * 1024,
   subagentTailEvents: 40,
@@ -437,7 +450,7 @@ function parseLineUnsafe(line: string, agent: LiveAgentRef | null): LiveEvent[] 
   return events;
 }
 
-function parseLineBuffer(buf: Buffer, agent: LiveAgentRef | null): LiveEvent[] {
+export function parseLineBuffer(buf: Buffer, agent: LiveAgentRef | null): LiveEvent[] {
   if (buf.length < 2 || isNoiseBuffer(buf)) return [];
   return parseTranscriptLine(buf.toString("utf8"), agent);
 }
@@ -485,6 +498,7 @@ async function readForward(
   agent: LiveAgentRef | null,
   budget: number,
   maxLine: number,
+  parse: LineParser = (line) => parseLineBuffer(line, agent),
 ): Promise<ForwardResult> {
   const events: LiveEvent[] = [];
   if (offset >= size) return { events, offset, more: false };
@@ -496,7 +510,7 @@ async function readForward(
     let start = 0;
     while (start <= lastNl) {
       const end = first.indexOf(NL, start);
-      for (const ev of parseLineBuffer(first.subarray(start, end), agent)) events.push(ev);
+      for (const ev of parse(first.subarray(start, end), offset + start)) events.push(ev);
       start = end + 1;
     }
     return { events, offset: offset + lastNl + 1, more: offset + first.length < size };
@@ -525,7 +539,7 @@ async function readForward(
     const next = pos + nl + 1;
     if (chunks && lineBytes <= maxLine) {
       chunks.push(block.subarray(0, nl));
-      for (const ev of parseLineBuffer(Buffer.concat(chunks), agent)) events.push(ev);
+      for (const ev of parse(Buffer.concat(chunks), offset)) events.push(ev);
     } else if (!noise) {
       events.push(oversizeEvent(agent, offset, maxLine));
     }
@@ -555,6 +569,7 @@ async function readTail(
   maxBytes: number,
   minTs: number,
   maxLine: number,
+  parse: LineParser = (line) => parseLineBuffer(line, agent),
 ): Promise<TailResult> {
   const groups: LiveEvent[][] = []; // newest line first
   let count = 0;
@@ -569,7 +584,7 @@ async function readTail(
 
   const take = (lineBuf: Buffer | null, lineOffset: number): void => {
     if (stop) return;
-    const evs = lineBuf ? parseLineBuffer(lineBuf, agent) : [oversizeEvent(agent, lineOffset, maxLine)];
+    const evs = lineBuf ? parse(lineBuf, lineOffset) : [oversizeEvent(agent, lineOffset, maxLine)];
     if (evs.length === 0) return;
     if (minTs > 0 && evs[0].ts > 0 && evs[0].ts < minTs) {
       stop = true;
@@ -812,7 +827,7 @@ export async function readTranscriptChunk(
 async function readChunk(
   transcriptPath: string,
   cursor: LiveCursor | null,
-  o: Required<ReadTranscriptOptions>,
+  o: ReaderOptions,
   unchanged: LiveCursor,
 ): Promise<LiveTranscriptChunk> {
   const main = await openForRead(transcriptPath);
@@ -827,7 +842,7 @@ async function readChunk(
   try {
     if (!cursor || cursor.m > main.size) {
       // Initial load, or the file shrank below our position (rotated / truncated): take the recent tail.
-      const tail = await readTail(main.fh, main.size, null, o.initialEvents, o.initialBytes, 0, o.maxLineBytes);
+      const tail = await readTail(main.fh, main.size, null, o.initialEvents, o.initialBytes, 0, o.maxLineBytes, o.parseMain);
       streams.push(tail.events);
       m = tail.endOffset;
       if (cursor) {
@@ -838,7 +853,7 @@ async function readChunk(
         since = oldest ? oldest.ts : tail.reachedStart ? 0 : Math.floor(main.mtimeMs);
       }
     } else {
-      const fwd = await readForward(main.fh, main.size, cursor.m, null, o.chunkBytes, o.maxLineBytes);
+      const fwd = await readForward(main.fh, main.size, cursor.m, null, o.chunkBytes, o.maxLineBytes, o.parseMain);
       streams.push(fwd.events);
       m = fwd.offset;
       more = fwd.more;
@@ -855,6 +870,7 @@ async function readChunk(
     if (cursor) Object.assign(s, cursor.s);
   } else {
     const known = cursor?.s ?? {};
+    if (o.forgetIdleMs !== undefined) since = Math.max(since, Date.now() - o.forgetIdleMs);
     // Newest first, so a shared tail budget goes to the most recently active agents.
     const byRecency = [...files].sort((a, b) => b.mtimeMs - a.mtimeMs);
     const perAgent = new Map<string, LiveEvent[]>();
@@ -864,7 +880,7 @@ async function readChunk(
       const prev = Object.hasOwn(known, file.id) ? known[file.id] : undefined;
       if (prev === undefined && file.mtimeMs < since) continue; // stale: not part of this window
       if (prev !== undefined && prev === file.size) {
-        s[file.id] = prev;
+        if (o.forgetIdleMs === undefined || file.mtimeMs >= since) s[file.id] = prev;
         continue;
       }
       const opened = await openForRead(file.path);
@@ -883,7 +899,8 @@ async function readChunk(
         } else if (cursor && opened.size <= o.chunkBytes) {
           // Small file that appeared (or was rewritten) while following: take it from the top.
           const fwd = await readForward(opened.fh, opened.size, 0, ref, o.chunkBytes, o.maxLineBytes);
-          perAgent.set(file.id, fwd.events);
+          const floor = o.forgetIdleMs === undefined ? 0 : since;
+          perAgent.set(file.id, floor ? fwd.events.filter((ev) => ev.ts === 0 || ev.ts >= floor) : fwd.events);
           s[file.id] = fwd.offset;
           more = more || fwd.more;
         } else if (tailBudget <= 0) {
@@ -919,4 +936,117 @@ async function readChunk(
   const chunk: LiveTranscriptChunk = { events: mergeByTime(streams), cursor: { m, s, since }, more };
   if (historyTruncated !== undefined) chunk.historyTruncated = historyTruncated;
   return chunk;
+}
+
+/** Byte offset just past the last complete line, looking back at most `maxBytes`; `size` when none is found. */
+async function lastLineEnd(fh: FileHandle, size: number, maxBytes: number): Promise<number> {
+  let pos = size;
+  while (pos > 0 && size - pos < maxBytes) {
+    const n = Math.min(TAIL_BLOCK_BYTES, pos);
+    const block = await readAt(fh, pos - n, n);
+    if (block.length < n) break;
+    const nl = block.lastIndexOf(NL);
+    if (nl >= 0) return pos - n + nl + 1;
+    pos -= n;
+  }
+  return pos === 0 ? 0 : size;
+}
+
+/**
+ * Cursor to follow a transcript from `mainOffset`: subagent files touched within `recentMs` are
+ * followed from their current end, older ones only if they change later (see `forgetIdleMs`).
+ */
+export async function followCursorFrom(transcriptPath: string, mainOffset: number, recentMs: number): Promise<LiveCursor> {
+  const since = Date.now() - recentMs;
+  const s: Record<string, number> = {};
+  for (const file of (await listSubagents(transcriptPath)) ?? []) {
+    if (file.mtimeMs < since || Object.keys(s).length >= MAX_CURSOR_AGENTS) continue;
+    const opened = await openForRead(file.path);
+    if (!opened) continue;
+    try {
+      s[file.id] = await lastLineEnd(opened.fh, opened.size, DEFAULTS.maxLineBytes);
+    } catch {
+      s[file.id] = opened.size;
+    } finally {
+      await opened.fh.close().catch(() => {});
+    }
+  }
+  return { m: mainOffset, s, since };
+}
+
+/**
+ * Events of the main transcript's lines in [from, to), merged with subagent events of the same
+ * period. Reads at most `maxBytes` of the main file (its newest part) and `maxAgentBytes` of
+ * subagent files; `cut` says something was left out. `from` / `to` must be line starts.
+ */
+export async function readTranscriptRange(
+  transcriptPath: string,
+  from: number,
+  to: number,
+  opts: { maxBytes: number; maxAgentBytes: number; parseMain?: LineParser },
+): Promise<{ events: LiveEvent[]; cut: boolean } | null> {
+  const main = await openForRead(transcriptPath);
+  if (!main) return null;
+  const streams: LiveEvent[][] = [];
+  let cut = false;
+  let atEnd = false;
+  try {
+    if (from < 0 || to <= from || to > main.size) return null;
+    let start = from;
+    if (to - from > opts.maxBytes) {
+      cut = true;
+      start = to - opts.maxBytes;
+    }
+    const buf = await readAt(main.fh, start, to - start);
+    // Lines appended after the range was issued belong to the follow, not to this read.
+    atEnd = (await lastLineEnd(main.fh, main.size, DEFAULTS.maxLineBytes)) <= to;
+    let pos = 0;
+    // A cut range starts inside a line: skip to the next one.
+    if (cut) pos = buf.indexOf(NL) + 1 || buf.length;
+    const events: LiveEvent[] = [];
+    const parse: LineParser = opts.parseMain ?? ((line) => parseLineBuffer(line, null));
+    while (pos < buf.length) {
+      const nl = buf.indexOf(NL, pos);
+      if (nl < 0) break;
+      for (const ev of parse(buf.subarray(pos, nl), start + pos)) events.push(ev);
+      pos = nl + 1;
+    }
+    streams.push(events);
+  } finally {
+    await main.fh.close().catch(() => {});
+  }
+
+  const stamps = streams[0].filter((ev) => ev.ts > 0).map((ev) => ev.ts);
+  if (stamps.length) {
+    const first = Math.min(stamps[0], stamps[stamps.length - 1]);
+    const last = atEnd ? Number.POSITIVE_INFINITY : Math.max(stamps[0], stamps[stamps.length - 1]);
+    let budget = opts.maxAgentBytes;
+    for (const file of (await listSubagents(transcriptPath)) ?? []) {
+      if (file.mtimeMs < first) continue;
+      const opened = await openForRead(file.path);
+      if (!opened) continue;
+      try {
+        const ref = await loadAgentRef(file);
+        // Started after this turn: one small read settles it.
+        const head = await readForward(opened.fh, opened.size, 0, ref, Math.min(64 * 1024, opened.size), DEFAULTS.maxLineBytes);
+        const begun = head.events.find((ev) => ev.ts > 0);
+        if (begun && begun.ts > last) continue;
+        if (budget <= 0) {
+          cut = true;
+          continue;
+        }
+        const allowed = budget;
+        const tail = await readTail(opened.fh, opened.size, ref, Number.POSITIVE_INFINITY, allowed, first, DEFAULTS.maxLineBytes);
+        budget -= tail.bytesRead;
+        const inWindow = tail.events.filter((ev) => ev.ts >= first && ev.ts <= last);
+        if (inWindow.length) streams.push(inWindow);
+        if (!tail.reachedStart && tail.bytesRead >= allowed) cut = true;
+      } catch {
+        cut = true;
+      } finally {
+        await opened.fh.close().catch(() => {});
+      }
+    }
+  }
+  return { events: mergeByTime(streams), cut };
 }

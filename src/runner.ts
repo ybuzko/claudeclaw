@@ -1657,11 +1657,15 @@ export async function run(
   agentName?: string,
   timeoutCategory?: string,
   onChunk?: (text: string) => void,
-  onToolEvent?: (line: string) => void
+  onToolEvent?: (line: string) => void,
+  /** Called when the run leaves its queue and starts executing. */
+  onStart?: () => void
 ): Promise<RunResult> {
   return enqueue(
-    () => runKeyStore.run(toRunKey(threadId), () =>
-      execClaude(name, prompt, threadId, modelOverride, timeoutMs, agentName, timeoutCategory, onChunk, onToolEvent)),
+    () => runKeyStore.run(toRunKey(threadId), () => {
+      try { onStart?.(); } catch {}
+      return execClaude(name, prompt, threadId, modelOverride, timeoutMs, agentName, timeoutCategory, onChunk, onToolEvent);
+    }),
     threadId,
   );
 }
@@ -1922,9 +1926,10 @@ export async function runUserMessage(
   agentName?: string,
   onChunk?: (text: string) => void,
   onToolEvent?: (line: string) => void,
-  modelOverride?: string
+  modelOverride?: string,
+  onStart?: () => void
 ): Promise<RunResult> {
-  return run(name, prefixUserMessageWithClock(prompt), threadId, modelOverride, undefined, agentName, undefined, onChunk, onToolEvent);
+  return run(name, prefixUserMessageWithClock(prompt), threadId, modelOverride, undefined, agentName, undefined, onChunk, onToolEvent, onStart);
 }
 
 // Path where Claude Code stores session JSONL transcripts for this project

@@ -23,6 +23,8 @@ export interface CleanedPrompt {
   label?: string;
   replyTo?: { who: string; text: string };
   attachments?: string[];
+  /** Sent from the web page: the id the page gave the message (`[web:<id>]`). */
+  webId?: string;
 }
 
 export interface CleanContext {
@@ -174,6 +176,9 @@ function parseTransportBody(lines: string[], header: Header): CleanedPrompt {
 
   let i = header.lines;
   if (/^\[thread:\d+\]$/.test(lines[i] ?? "")) i++;
+  // Written by src/commands/telegram.ts for messages sent from the web page.
+  const webId = header.transport === "telegram" ? /^\[web:([0-9a-f-]{36})\]$/.exec(lines[i] ?? "")?.[1] : undefined;
+  if (webId) i++;
 
   if (header.transport === "slack") {
     // Slack puts its directives file and fetched thread history between the header and the message.
@@ -331,6 +336,7 @@ function parseTransportBody(lines: string[], header: Header): CleanedPrompt {
   if (header.sender) out.sender = header.sender;
   if (replyTo) out.replyTo = replyTo;
   if (attachments.length) out.attachments = attachments;
+  if (webId) out.webId = webId;
   return out;
 }
 

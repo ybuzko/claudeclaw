@@ -282,14 +282,18 @@ describe("GET /api/topics/messages", () => {
       busy: false,
     });
     expect(first.body.messages.map((m: any) => `${m.role}:${m.text}`)).toEqual([
+      "activity:",
       "bot:answer 5",
       "user:question 6",
+      "activity:",
       "bot:answer 6",
       "user:question 7",
+      "activity:",
       "bot:answer 7",
     ]);
-    expect(first.body.messages[1]).toMatchObject({ sender: "braindancer3" });
-    expect(first.body.messages[0]).toMatchObject({ reaction: "👍" });
+    expect(first.body.messages[2]).toMatchObject({ sender: "braindancer3" });
+    expect(first.body.messages[1]).toMatchObject({ reaction: "👍" });
+    expect(first.body.messages[0].activity).toMatchObject({ steps: 1, thought: true, notes: 0 });
     expect(typeof first.body.older).toBe("string");
 
     const all: string[] = first.body.messages.map((m: any) => m.id);
@@ -303,13 +307,13 @@ describe("GET /api/topics/messages", () => {
       older = res.body.older;
       expect(++calls).toBeLessThan(10);
     }
-    expect(all.length).toBe(16);
-    expect(new Set(all).size).toBe(16);
+    expect(all.length).toBe(24); // 8 × question, activity, answer
+    expect(new Set(all).size).toBe(24);
 
     const reset = await call(`/api/topics/messages?${q({ key: KEY, limit: "2", before: "10", session: SID_B })}`);
     expect(reset.status).toBe(200);
     expect(reset.body.reset).toBe(true);
-    expect(reset.body.messages.map((m: any) => m.text)).toEqual(["question 7", "answer 7"]);
+    expect(reset.body.messages.map((m: any) => m.text)).toEqual(["question 7", "", "answer 7"]);
   });
 
   test("orphan and transcript-less keys", async () => {

@@ -16,8 +16,10 @@ import { findSessionJsonlPath } from "../sessionFiles";
 import { resolveSkillPrompt, listSkills } from "../skills";
 import { mkdir } from "node:fs/promises";
 import { extname, join } from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
 import { extractTopicNameEvents, isForumServiceMessage, learnTopicNameEvents } from "../topicNames";
+import type { SendHooks, SendTarget } from "../ui/services/topicSend";
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
 
@@ -97,6 +99,8 @@ interface TelegramMessage {
   media_group_id?: string;
   /** Set by the album coalescer: the album's other items, merged into this one. */
   albumMessages?: TelegramMessage[];
+  /** Set by deliverWebMessage: written on the web page, not received from Telegram. */
+  web?: { id: string; hooks: SendHooks };
   from?: TelegramUser;
   reply_to_message?: {
     message_id?: number;
@@ -511,7 +515,12 @@ function normalizeReaction(emoji: string): string | null {
 // no multi-message form, so anything longer has to be sent, not edited.
 const TELEGRAM_MAX_LEN = 4096;
 
+// While a message sent from the web page is handled: what the bot says about it outside the
+// agent's session (command answers, notices) also goes to the page. Null once the agent has the turn.
+const webTurn = new AsyncLocalStorage<{ hooks: SendHooks | null }>();
+
 async function sendMessage(token: string, chatId: number, text: string, threadId?: number): Promise<void> {
+  webTurn.getStore()?.hooks?.onNotice(text);
   const normalized = normalizeTelegramText(text).replace(/\[react:[^\]\r\n]+\]/gi, "");
   const html = markdownToTelegramHtml(normalized);
   const MAX_LEN = TELEGRAM_MAX_LEN;
@@ -1231,7 +1240,137 @@ function getTelegramSessionKey(
   return `tg:${chatId}`;
 }
 
+// --- Messages from the web page ---
+
+/** First line of the bot's copy of a message the owner wrote on the web page. */
+const WEB_MARKER = "🖥";
+const WEB_MARKER_RE = /^🖥 (.{1,64}) · from the web(?: \(\d+\/\d+\))?\n/;
+const BUSY_NOTICE = "Claude is busy in this topic — try again in a moment, or use /fork for a quick parallel task.";
+
+/** Commands handleMessage answers by itself; everything else reaches the agent and minds the busy check. */
+const CONTROL_COMMANDS = new Set([
+  "/start", "/reset", "/compact", "/status", "/context", "/usage", "/kill", "/verbose", "/model", "/modelids",
+  "/modelhaiku", "/modelsonnet", "/modelopus", "/modelfable", "/modelid", "/modeldefault",
+  "/queue", "/queueon", "/queueoff", "/fork", "/mode",
+]);
+
+// userId -> profile, for the name in prompts and in the marker. Learned from incoming messages, else asked once.
+const knownUsers = new Map<number, TelegramUser>();
+
+async function lookUpUser(token: string, chatId: number, userId: number): Promise<TelegramUser> {
+  const known = knownUsers.get(userId);
+  if (known) return known;
+  try {
+    const res = await callApi<{ ok: boolean; result: { user?: TelegramUser } }>(token, "getChatMember", { chat_id: chatId, user_id: userId });
+    if (res.ok && res.result.user?.id === userId) {
+      knownUsers.set(userId, res.result.user);
+      return res.result.user;
+    }
+  } catch (err) {
+    debugLog(`getChatMember failed: ${err instanceof Error ? err.message : err}`);
+  }
+  return { id: userId, first_name: String(userId) };
+}
+
+/** Posts the owner's message in the topic, marked as theirs. Returns the ids of the posted parts. */
+async function mirrorWebMessage(token: string, target: SendTarget, author: string, text: string): Promise<number[]> {
+  const room = TELEGRAM_MAX_LEN - 120; // for the marker line
+  const parts: string[] = [];
+  for (let rest = text; rest; ) {
+    let cut = rest.length <= room ? rest.length : rest.lastIndexOf("\n", room);
+    if (cut < room / 2 && rest.length > room) cut = room;
+    // Never between the halves of a surrogate pair.
+    if (cut < rest.length && /[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n/, "");
+  }
+  const ids: number[] = [];
+  for (const [i, part] of parts.entries()) {
+    const count = parts.length > 1 ? ` (${i + 1}/${parts.length})` : "";
+    // Plain text: whatever was typed shows up as typed.
+    const res = await callApi<{ ok: boolean; result: { message_id: number } }>(token, "sendMessage", {
+      chat_id: target.chatId,
+      text: `${WEB_MARKER} ${author} · from the web${count}\n${part}`,
+      ...(target.threadId ? { message_thread_id: target.threadId } : {}),
+    });
+    ids.push(res.result.message_id);
+  }
+  return ids;
+}
+
+// sessionKey -> web messages being posted to Telegram; they claim the topic before the handler can.
+const webClaims = new Map<string, number>();
+// sessionKey -> the last posting, so messages reach Telegram and the agent in the order they were sent.
+const webPosts = new Map<string, Promise<unknown>>();
+
+/**
+ * A message the owner wrote on the web page: post it in its topic, then handle it exactly like one
+ * received there. The bot never receives its own posts, so the copy cannot start a second turn.
+ * When Telegram refuses the copy, nothing runs: the topic would be missing half the conversation.
+ */
+export async function deliverWebMessage(target: SendTarget, text: string, id: string, hooks: SendHooks): Promise<void> {
+  const config = getSettings().telegram;
+  const ownerId = config.allowedUserIds[0];
+  if (!config.token || ownerId === undefined) return hooks.onState("failed", "Telegram is not configured.");
+  const { chatId, threadId } = target;
+  const isPrivate = target.key.startsWith("tg:dm:");
+  // A private chat's id is the user's id.
+  const userId = isPrivate ? chatId : ownerId;
+  if (!isAllowed(userId, config.allowedUserIds)) return hooks.onState("failed", "This person may not talk to the bot.");
+  if (getTelegramSessionKey(chatId, threadId, userId, isPrivate, config.dmIsolation) !== target.key) {
+    return hooks.onState("failed", "This chat no longer uses this session.");
+  }
+
+  const command = extractTelegramCommand(text);
+  const wizard = (command && isWizardTrigger(command)) || hasActiveWizard({ iface: "telegram", scopeId: String(chatId) });
+  const forAgent = !wizard && !(command && CONTROL_COMMANDS.has(command));
+  if (forAgent) {
+    // Same rule as in handleMessage, applied before anything is posted: a refused message leaves no trace.
+    const busy = isTopicBusy(target.key) || (webClaims.get(target.key) ?? 0) > 0;
+    if (busy && !queueEnabledTopics.has(modelKey(chatId, threadId))) return hooks.onState("busy", BUSY_NOTICE);
+    webClaims.set(target.key, (webClaims.get(target.key) ?? 0) + 1);
+  }
+
+  let message: TelegramMessage;
+  const posting = (webPosts.get(target.key) ?? Promise.resolve()).then(async () => {
+    const from = await lookUpUser(config.token, chatId, userId);
+    const ids = await mirrorWebMessage(config.token, target, from.username ?? from.first_name, text);
+    return { from, ids };
+  });
+  const settled = posting.then(() => {}, () => {});
+  webPosts.set(target.key, settled);
+  try {
+    const { from, ids } = await posting;
+    message = {
+      message_id: ids[0],
+      mergedMessageIds: ids.slice(1),
+      from,
+      chat: { id: chatId, type: isPrivate ? "private" : "supergroup" },
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      text,
+      web: { id, hooks },
+    };
+  } catch (err) {
+    console.error(`[Telegram] could not post a web message in ${target.key}: ${err instanceof Error ? err.message : err}`);
+    return hooks.onState("failed", "Telegram did not accept the message, so it was not passed on.");
+  } finally {
+    if (webPosts.get(target.key) === settled) webPosts.delete(target.key);
+    if (forAgent) {
+      const n = (webClaims.get(target.key) ?? 1) - 1;
+      if (n > 0) webClaims.set(target.key, n); else webClaims.delete(target.key);
+    }
+  }
+  if (!forAgent) hooks.onState("working");
+  // Runs synchronously up to the handler's own claim, so the topic is never seen as free in between.
+  await webTurn.run({ hooks }, () => handleMessage(message));
+}
+
 // --- Message handler ---
+
+/** A run is in flight in this session, or a message was accepted for one. */
+function isTopicBusy(sessionKey: string | undefined): boolean {
+  return isThreadBusy(sessionKey) || (topicClaims.get(sessionKey as string) ?? 0) > 0;
+}
 
 // sessionKey -> messages accepted for a run that the runner hasn't counted yet.
 const topicClaims = new Map<string, number>();
@@ -1380,7 +1519,8 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
 
   if (!isPrivate && !isGroup) return;
 
-  const triggerReason = isGroup ? groupTriggerReason(message) : "private_chat";
+  const web = message.web;
+  const triggerReason = web ? "web" : isGroup ? groupTriggerReason(message) : "private_chat";
   if (isGroup && !triggerReason) {
     debugLog(
       `Skip group message chat=${chatId} from=${userId ?? "unknown"} reason=no_trigger text="${(text ?? "").slice(0, 80)}"`
@@ -1405,6 +1545,8 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     debugLog(`Skip message chat=${chatId} from=${userId ?? "unknown"} reason=empty_text`);
     return;
   }
+
+  if (message.from && !web) knownUsers.set(message.from.id, message.from);
 
   const command = text ? extractTelegramCommand(text) : null;
   if (command === "/start") {
@@ -1765,7 +1907,9 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   if (isRateLimited()) {
     const resetAt = new Date(getRateLimitResetAt());
     const resetStr = resetAt.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
-    await sendMessage(config.token, chatId, `Usage limit reached. Resets at ${resetStr} UTC. I'll be back after that.`, threadId);
+    const notice = `Usage limit reached. Resets at ${resetStr} UTC. I'll be back after that.`;
+    web?.hooks.onState("failed", notice);
+    await sendMessage(config.token, chatId, notice, threadId);
     return;
   }
 
@@ -1773,7 +1917,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   // counts a run once runUserMessage starts, which is after downloads/transcription;
   // without the claim, a second message landing in that window passes the busy check
   // (and gets acked) before being rejected.
-  const busyAtArrival = isThreadBusy(sessionKey) || (topicClaims.get(sessionKey) ?? 0) > 0;
+  const busyAtArrival = isTopicBusy(sessionKey);
   const rejectAsBusy = busyAtArrival && !queueEnabledTopics.has(modelKey(chatId, threadId));
   if (!rejectAsBusy) {
     topicClaims.set(sessionKey, (topicClaims.get(sessionKey) ?? 0) + 1);
@@ -1784,6 +1928,14 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
         console.warn(`[Telegram] ack reaction failed for ${label}: ${err instanceof Error ? err.message : err}`);
       });
     }
+  }
+
+  if (web) {
+    // From here on the page follows the turn in the transcript; its own notices end.
+    const turn = webTurn.getStore();
+    if (turn) turn.hooks = null;
+    if (rejectAsBusy) web.hooks.onState("busy", BUSY_NOTICE);
+    else web.hooks.onState(busyAtArrival ? "queued" : "working");
   }
 
   // Swap the ack on every acked part for the turn's outcome. No-op when unchanged.
@@ -1874,6 +2026,8 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
 
     const promptParts = [`[Telegram from ${label}]`];
     if (threadId) promptParts.push(`[thread:${threadId}]`);
+    // Lets the page recognise its own message in the transcript; src/ui/services/chatClean.ts removes it.
+    if (web) promptParts.push(`[web:${web.id}]`);
     // Include the message being replied to / quoted so Claude has the context.
     // Telegram puts the full original in reply_to_message; quote.text holds the
     // specific highlighted excerpt when the user quotes only part of a message.
@@ -1881,10 +2035,15 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     const quotedExcerpt = message.quote?.text;
     if (quotedExcerpt || repliedText) {
       const fromBot = botId != null && message.reply_to_message?.from?.id === botId;
-      const who = fromBot
-        ? "your own earlier message"
-        : `a message from ${message.reply_to_message?.from?.first_name ?? "someone"}`;
-      promptParts.push(`In reply to ${who}: ${wrapUntrusted("replied-message", quotedExcerpt ?? repliedText!, 2000)}`);
+      // The bot's copy of a web message is the owner's words, not the agent's.
+      const mirrored = fromBot ? WEB_MARKER_RE.exec(repliedText ?? "") : null;
+      const who = mirrored
+        ? `a message from ${mirrored[1]}`
+        : fromBot
+          ? "your own earlier message"
+          : `a message from ${message.reply_to_message?.from?.first_name ?? "someone"}`;
+      const quoted = (quotedExcerpt ?? repliedText!).replace(WEB_MARKER_RE, "");
+      promptParts.push(`In reply to ${who}: ${wrapUntrusted("replied-message", quoted, 2000)}`);
     }
     if (skillContext) {
       // Strip the slash command from the message text and pass remaining args
@@ -1962,11 +2121,11 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     let streamMsgId: number | null = null;
     let hadToolLines = false;
     if (busy && !queueEnabledTopics.has(modelKey(chatId, threadId))) {
-      await sendMessage(config.token, chatId, "Claude is busy in this topic — try again in a moment, or use /fork for a quick parallel task.", threadId);
+      await sendMessage(config.token, chatId, BUSY_NOTICE, threadId);
       return;
     } else {
       const stream = makeStreamCallback(config.token, chatId, threadId, { verbose });
-      result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride);
+      result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride, () => web?.hooks.onState("working"));
       const streamResult = await stream.waitForStreamMsg();
       streamMsgId = streamResult.msgId;
       hadToolLines = streamResult.hadToolLines;
@@ -1977,6 +2136,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       const errorMsg = isTimedOut
         ? `⏱ Request timed out — the subprocess took too long and was killed. Try again or split into smaller steps.`
         : `Error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown error"}`;
+      web?.hooks.onState("failed", errorMsg);
       if (streamMsgId) {
         await callApi(config.token, "editMessageText", {
           chat_id: chatId, message_id: streamMsgId, text: errorMsg,
@@ -1992,6 +2152,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       const { cleanedText: afterFile, filePaths } = extractSendFileDirectives(afterVoice);
       const { cleanedText: afterVideo, videoPaths } = extractSendVideoDirectives(afterFile);
       const { cleanedText, buttonRows } = extractButtonsDirective(afterVideo);
+      web?.hooks.onReply(cleanedText);
       await finalizeReactions(reactionEmoji ?? DONE_REACTION);
       for (const vp of voicePaths) {
         try {
@@ -2081,6 +2242,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error(`[Telegram] Error for ${label}: ${errMsg}`);
+    web?.hooks.onState("failed", `Error: ${errMsg}`);
     await sendMessage(config.token, chatId, `Error: ${errMsg}`, threadId);
     await finalizeReactions(ERROR_REACTION);
   } finally {
