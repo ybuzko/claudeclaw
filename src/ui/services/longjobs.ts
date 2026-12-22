@@ -8,7 +8,7 @@
 import { constants as FS } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isLongjobName, isSessionId, type LongjobInfo } from "./liveTypes";
 
 /** Units carry RuntimeMaxSec=12h; used only when systemd cannot be asked. */
@@ -501,11 +501,52 @@ async function readDetails(job: JobStatus): Promise<Details> {
   return details;
 }
 
+/**
+ * Jobs that could own the same transcript as `job` and get first pick: same cwd and prompt,
+ * started up to the match window before it (same second: lower name first). Time and prompt
+ * cannot tell such jobs apart, so they are resolved oldest first, each taking the earliest
+ * transcript still unclaimed. Only a session id recorded in meta.json is proof.
+ */
+async function elderRivals(job: JobStatus, cwd: string, prompt: string, startedAt: number): Promise<JobStatus[]> {
+  const root = dirname(job.dir);
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const wanted = prompt.trim();
+  const out: JobStatus[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !isLongjobName(entry.name) || entry.name === job.name) continue;
+    try {
+      const other = await readJobStatus(root, entry.name);
+      const otherStart = other.status?.parsed.startedAt;
+      if (otherStart === undefined || otherStart > startedAt || otherStart < startedAt - MATCH_AFTER_MS) continue;
+      if (otherStart === startedAt && entry.name > job.name) continue;
+      const otherDetails = await readDetails(other);
+      if (otherDetails.cwd !== cwd) continue;
+      if (!otherDetails.metaSessionId) {
+        const otherPrompt = await readSmallText(join(other.dir, "prompt.md"), PROMPT_MAX_BYTES);
+        if (otherPrompt === null || otherPrompt.trim() !== wanted) continue;
+      }
+      out.push(other);
+    } catch {
+      // unreadable neighbour: not a rival
+    }
+  }
+  const startOf = (j: JobStatus) => j.status?.parsed.startedAt ?? 0;
+  out.sort((a, b) => startOf(a) - startOf(b) || a.name.localeCompare(b.name));
+  return out;
+}
+
 async function resolveMatchedSession(
   job: JobStatus,
   details: Details,
   state: LongjobInfo["state"],
   now: number,
+  /** Skip the retry back-off (used when a younger identical job needs this one settled first). */
+  force = false,
 ): Promise<string | undefined> {
   const parsed = job.status?.parsed;
   if (!parsed || parsed.startedAt === undefined || !details.cwd) return undefined;
@@ -513,7 +554,7 @@ async function resolveMatchedSession(
   const hit = matchedCache.get(key);
   if (hit) return hit;
   const missedAt = missCache.get(key);
-  if (missedAt !== undefined) {
+  if (missedAt !== undefined && !force) {
     const wait = state === "running" ? RETRY_RUNNING_MS : RETRY_ENDED_MS;
     const age = now - missedAt;
     if (age >= 0 && age < wait) return undefined;
@@ -529,6 +570,12 @@ async function resolveMatchedSession(
       // A transcript belongs to one job: skip those already matched to another job (or to an
       // earlier run of this name), so identical jobs cannot both show the same session.
       const exclude = new Set<string>();
+      // Older identical jobs choose first (see elderRivals); whatever they hold is off limits.
+      for (const rival of await elderRivals(job, cwd, prompt, startedAt)) {
+        const rivalDetails = await readDetails(rival);
+        const held = rivalDetails.metaSessionId ?? (await resolveMatchedSession(rival, rivalDetails, "finished", now, true));
+        if (held) exclude.add(held);
+      }
       for (const [otherKey, id] of matchedCache) if (otherKey !== key) exclude.add(id);
       return matchLongjobSession({ cwd, startedAt, prompt, finishedAt, exclude });
     })()

@@ -560,3 +560,41 @@ describe("getLongjob name safety", () => {
     expect(job?.cwd).toBe("/work/proj");
   });
 });
+
+describe("identical jobs without meta.json (same cwd and prompt, started seconds apart)", () => {
+  const CWD = "/work/twins";
+  const START = NOW - 10 * MIN;
+  const sessions = (r: Awaited<ReturnType<typeof listLongjobs>>) =>
+    Object.fromEntries(r.running.map((j) => [j.name, j.sessionId]));
+
+  test("each gets its own transcript even when the older one's begins just before the younger starts", async () => {
+    makeJob("twin-a", { startedAt: START, cwd: CWD, prompt: "same prompt\n" });
+    makeJob("twin-b", { startedAt: START + 2000, cwd: CWD, prompt: "same prompt\n" });
+    transcript(CWD, SID_A, { prompt: "same prompt", ts: START + 1500 });
+    transcript(CWD, SID_B, { prompt: "same prompt", ts: START + 3500 });
+    for (let i = 0; i < 20; i++) {
+      resetLongjobCaches();
+      const res = await listLongjobs({ now: NOW, probe: probeOf("twin-a", "twin-b") });
+      expect(sessions(res)).toEqual({ "twin-a": SID_A, "twin-b": SID_B });
+    }
+  });
+
+  test("the younger job asked first still leaves the older transcript to the older job", async () => {
+    makeJob("twin-a", { startedAt: START, cwd: CWD, prompt: "same prompt\n" });
+    makeJob("twin-b", { startedAt: START + 2000, cwd: CWD, prompt: "same prompt\n" });
+    transcript(CWD, SID_A, { prompt: "same prompt", ts: START + 1500 });
+    const probe = probeOf("twin-a", "twin-b");
+    expect((await getLongjob("twin-b", { now: NOW, probe }))?.sessionId).toBeUndefined();
+    expect((await getLongjob("twin-a", { now: NOW, probe }))?.sessionId).toBe(SID_A);
+    transcript(CWD, SID_B, { prompt: "same prompt", ts: START + 3500 });
+    expect((await getLongjob("twin-b", { now: NOW + 6000, probe }))?.sessionId).toBe(SID_B);
+  });
+
+  test("a different prompt or cwd is not a rival", async () => {
+    makeJob("twin-a", { startedAt: START, cwd: CWD, prompt: "other prompt\n" });
+    makeJob("twin-b", { startedAt: START + 2000, cwd: CWD, prompt: "same prompt\n" });
+    transcript(CWD, SID_B, { prompt: "same prompt", ts: START + 3500 });
+    const res = await listLongjobs({ now: NOW, probe: probeOf("twin-a", "twin-b") });
+    expect(sessions(res)).toEqual({ "twin-a": undefined, "twin-b": SID_B });
+  });
+});
