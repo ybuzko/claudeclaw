@@ -25,7 +25,8 @@ const MTIME_SLACK_MS = 5_000;
 // begin before it; 1 s of slack only. A wider window lets a job started seconds after an
 // identical one (same cwd and prompt) pick up the earlier job's transcript.
 const MATCH_BEFORE_MS = 1_000;
-const MATCH_END_SLACK_MS = 5_000;
+// A transcript starts before its job ends (`finished` is also truncated to the second).
+const MATCH_END_SLACK_MS = 1_000;
 const MATCH_AFTER_MS = 10 * 60 * 1000;
 /** meta.json is written just before launch; a larger gap to `started` means it belongs to another run. */
 const META_BEFORE_START_MS = 10 * 60 * 1000;
