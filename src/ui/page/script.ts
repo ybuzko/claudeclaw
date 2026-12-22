@@ -969,6 +969,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     const tabDashboardBtn = $("tab-dashboard");
     const tabChatBtn = $("tab-chat");
     const tabUsageBtn = $("tab-usage");
+    const tabLiveBtn = $("tab-live");
     const dashboardPanel = $("dashboard-panel");
     const chatPanel = $("chat-panel");
     const usagePanel = $("usage-panel");
@@ -1090,8 +1091,9 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     })();
 
     function setActiveTab(tab) {
-      const allBtns = [tabDashboardBtn, tabChatBtn, tabUsageBtn];
-      const allPanels = [dashboardPanel, chatPanel, usagePanel];
+      const allBtns = [tabDashboardBtn, tabChatBtn, tabUsageBtn, tabLiveBtn];
+      const allPanels = [dashboardPanel, chatPanel, usagePanel, $("live-panel")];
+      liveSetShown(tab === "live");
       allBtns.forEach(b => { if (b) { b.classList.remove("tab-btn-active"); b.setAttribute("aria-selected", "false"); } });
       allPanels.forEach(p => { if (p) p.hidden = true; });
 
@@ -1104,6 +1106,11 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         tabUsageBtn && tabUsageBtn.setAttribute("aria-selected", "true");
         if (usagePanel) usagePanel.hidden = false;
         fetchUsage();
+      } else if (tab === "live") {
+        tabLiveBtn && tabLiveBtn.classList.add("tab-btn-active");
+        tabLiveBtn && tabLiveBtn.setAttribute("aria-selected", "true");
+        const livePanelEl = $("live-panel");
+        if (livePanelEl) livePanelEl.hidden = false;
       } else {
         tabChatBtn && tabChatBtn.classList.add("tab-btn-active");
         tabChatBtn && tabChatBtn.setAttribute("aria-selected", "true");
@@ -1638,4 +1645,781 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     }
 
     fetchUsage();
-    setInterval(fetchUsage, 60_000);`;
+    setInterval(fetchUsage, 60_000);
+
+    // ── Live (read-only view of running work) ──
+    // All server data below is untrusted: it only ever reaches the DOM through
+    // createElement + textContent, never through HTML strings.
+    var LIVE_LIST_MS = 3000;
+    var LIVE_LIST_DETAIL_MS = 10000;
+    var LIVE_FOLLOW_MS = 1500;
+    var LIVE_PIN_PX = 80;
+    var LIVE_LONG_LINES = 8;
+    var LIVE_LONG_CHARS = 600;
+
+    var livePanel = $("live-panel");
+    var liveListView = $("live-list-view");
+    var liveDetailView = $("live-detail-view");
+    var liveListError = $("live-list-error");
+    var liveRunningEl = $("live-running");
+    var liveFinishedSection = $("live-finished-section");
+    var liveFinishedEl = $("live-finished");
+    var liveBackBtn = $("live-back");
+    var liveDetailTitle = $("live-detail-title");
+    var liveDetailMeta = $("live-detail-meta");
+    var liveHistoryNote = $("live-history-note");
+    var liveEventsEl = $("live-events");
+    var liveDetailStatus = $("live-detail-status");
+    var liveNewBtn = $("live-new-activity");
+
+    var liveShown = false;
+    var liveInAppNav = false;
+    var liveList = { data: null, skew: 0, sig: null, busy: false, timer: null, fails: 0, ticks: [], scrollY: 0 };
+    var liveDetail = null;
+    var liveHeadSig = null;
+    var liveHeadTick = null;
+
+    function liveEl(tag, cls, text) {
+      var node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text != null) node.textContent = String(text);
+      return node;
+    }
+
+    function liveVisible() {
+      return document.visibilityState === "visible";
+    }
+
+    function liveNow() {
+      return Date.now() + liveList.skew;
+    }
+
+    function liveNum(v) {
+      return typeof v === "number" && isFinite(v) ? v : null;
+    }
+
+    function liveStr(v) {
+      return typeof v === "string" ? v : "";
+    }
+
+    // Long absolute paths are cut at the useless end on a phone: show the last two
+    // segments in the one-line summary (the full path is in the expanded input).
+    function liveShortSummary(s) {
+      if (s.length > 36 && s.charAt(0) === "/" && s.indexOf(" ") === -1) {
+        var parts = s.split("/");
+        if (parts.length > 3) return "…/" + parts.slice(-2).join("/");
+      }
+      return s;
+    }
+
+    function liveFmtDur(ms) {
+      var s = Math.max(0, Math.floor(ms / 1000));
+      if (s < 60) return s + "s";
+      var m = Math.floor(s / 60);
+      if (m < 60) return m + "m " + (s % 60) + "s";
+      var h = Math.floor(m / 60);
+      if (h < 24) return h + "h " + (m % 60) + "m";
+      return Math.floor(h / 24) + "d " + (h % 24) + "h";
+    }
+
+    function liveFmtClock(ms, withSeconds) {
+      var d = new Date(ms);
+      if (isNaN(d.getTime())) return "";
+      var opts = { hour: "2-digit", minute: "2-digit" };
+      if (withSeconds) opts.second = "2-digit";
+      var out = d.toLocaleTimeString([], opts);
+      var today = new Date();
+      if (d.toDateString() !== today.toDateString()) {
+        out = d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", " + out;
+      }
+      return out;
+    }
+
+    function liveParseHash() {
+      var h = location.hash || "";
+      if (h === "#live" || h === "#live/") return { live: true, ref: null };
+      if (h.indexOf("#live/") === 0) {
+        var ref = null;
+        try { ref = decodeURIComponent(h.slice(6)); } catch (_) { ref = null; }
+        return { live: true, ref: ref || null };
+      }
+      return { live: false, ref: null };
+    }
+
+    function liveRoute() {
+      var r = liveParseHash();
+      if (!r.live) {
+        if (liveShown) setActiveTab("dashboard");
+        return;
+      }
+      if (!liveShown) setActiveTab("live");
+      else liveApplyRoute();
+    }
+
+    // Called by setActiveTab for every tab change.
+    function liveSetShown(on) {
+      if (!on && liveParseHash().live) {
+        history.pushState(null, "", location.pathname + location.search);
+      }
+      liveShown = !!on;
+      document.body.classList.toggle("live-active", liveShown);
+      if (liveShown) {
+        liveApplyRoute();
+      } else {
+        liveCloseDetail();
+        document.body.classList.remove("live-detail");
+        clearTimeout(liveList.timer);
+        liveList.timer = null;
+      }
+    }
+
+    function liveApplyRoute() {
+      if (!liveShown) return;
+      var r = liveParseHash();
+      if (r.ref) {
+        var fresh = !liveDetail || liveDetail.ref !== r.ref;
+        if (fresh) {
+          if (!liveDetail && liveListView && !liveListView.hidden) liveList.scrollY = window.scrollY;
+          liveOpenDetail(r.ref);
+        }
+        if (liveListView) liveListView.hidden = true;
+        if (liveDetailView) liveDetailView.hidden = false;
+        document.body.classList.add("live-detail");
+        if (fresh) liveScrollBottom();
+      } else {
+        var wasDetail = !!liveDetail;
+        liveCloseDetail();
+        if (liveDetailView) liveDetailView.hidden = true;
+        if (liveListView) liveListView.hidden = false;
+        document.body.classList.remove("live-detail");
+        if (wasDetail) window.scrollTo(0, liveList.scrollY || 0);
+      }
+      if (!liveList.busy) liveScheduleList(0);
+    }
+
+    // ── Live: list ──
+
+    function liveScheduleList(delay) {
+      clearTimeout(liveList.timer);
+      liveList.timer = null;
+      if (!liveShown || !liveVisible()) return;
+      liveList.timer = setTimeout(liveFetchList, delay);
+    }
+
+    function liveFetchList() {
+      liveList.timer = null;
+      if (!liveShown || !liveVisible() || liveList.busy) return;
+      liveList.busy = true;
+      fetch("/api/live")
+        .then(function(res) {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.json();
+        })
+        .then(function(data) {
+          if (!data || data.ok !== true) throw new Error(data && data.error ? String(data.error) : "unexpected response");
+          liveList.fails = 0;
+          var now = liveNum(data.now);
+          liveList.skew = now === null ? 0 : now - Date.now();
+          liveList.data = data;
+          liveSetListError("");
+          liveRenderList();
+          liveRenderDetailHead();
+        })
+        .catch(function(err) {
+          liveList.fails += 1;
+          liveSetListError("Could not refresh (" + liveErrText(err) + "). Retrying…");
+          if (!liveList.data && liveRunningEl) {
+            liveRunningEl.textContent = "";
+            liveRunningEl.appendChild(liveEl("div", "live-empty", "Not loaded yet"));
+          }
+        })
+        .then(function() {
+          liveList.busy = false;
+          var base = liveDetail ? LIVE_LIST_DETAIL_MS : LIVE_LIST_MS;
+          var delay = liveList.fails ? Math.min(base * Math.pow(2, liveList.fails), 30000) : base;
+          liveScheduleList(delay);
+        });
+    }
+
+    function liveErrText(err) {
+      var msg = err && err.message ? String(err.message) : "network error";
+      if (msg.length > 120) msg = msg.slice(0, 120) + "…";
+      return msg;
+    }
+
+    function liveSetListError(msg) {
+      if (!liveListError) return;
+      liveListError.textContent = msg;
+      liveListError.hidden = !msg;
+    }
+
+    function liveArr(v) {
+      return Array.isArray(v) ? v.filter(function(x) { return x && typeof x === "object" && typeof x.ref === "string"; }) : [];
+    }
+
+    function liveListModel() {
+      var data = liveList.data || {};
+      var lj = data.longjobs && data.longjobs.available === true ? data.longjobs : null;
+      var running = [];
+      liveArr(data.runs).forEach(function(run) {
+        running.push({
+          ref: run.ref,
+          title: liveStr(run.title) || liveStr(run.name) || "Run",
+          badge: liveStr(run.kind) || "run",
+          model: liveStr(run.model) || "default model",
+          cwd: "",
+          startedAt: liveNum(run.startedAt),
+        });
+      });
+      if (lj) {
+        liveArr(lj.running).forEach(function(job) {
+          running.push({
+            ref: job.ref,
+            title: liveStr(job.name) || "longjob",
+            badge: "longjob",
+            model: liveStr(job.model) || "default model",
+            cwd: liveStr(job.cwd),
+            startedAt: liveNum(job.startedAt),
+          });
+        });
+      }
+      var finished = [];
+      if (lj) {
+        liveArr(lj.finished).forEach(function(job) {
+          finished.push({
+            ref: job.ref,
+            title: liveStr(job.name) || "longjob",
+            model: liveStr(job.model) || "default model",
+            cwd: liveStr(job.cwd),
+            startedAt: liveNum(job.startedAt),
+            finishedAt: liveNum(job.finishedAt),
+            exitCode: liveNum(job.exitCode),
+            state: liveStr(job.state),
+          });
+        });
+      }
+      return { running: running, finished: finished };
+    }
+
+    function liveExitChip(item) {
+      if (item.exitCode !== null) {
+        return liveEl("span", "live-exit " + (item.exitCode === 0 ? "live-exit-ok" : "live-exit-bad"), "exit " + item.exitCode);
+      }
+      if (item.state === "stopped") return liveEl("span", "live-exit live-exit-none", "stopped, no exit code");
+      return liveEl("span", "live-exit live-exit-none", "finished");
+    }
+
+    function liveEntry(item, finished) {
+      var a = liveEl("a", "live-entry");
+      a.href = "#live/" + encodeURIComponent(item.ref);
+      var top = liveEl("div", "live-entry-top");
+      top.appendChild(liveEl("span", "live-entry-title", item.title));
+      if (finished) top.appendChild(liveExitChip(item));
+      else top.appendChild(liveEl("span", "live-badge", item.badge));
+      a.appendChild(top);
+      var meta = liveEl("div", "live-entry-meta");
+      meta.appendChild(liveEl("span", "", item.model));
+      if (finished) {
+        if (item.startedAt !== null && item.finishedAt !== null) {
+          meta.appendChild(liveEl("span", "", "ran " + liveFmtDur(item.finishedAt - item.startedAt)));
+        }
+        if (item.finishedAt !== null) meta.appendChild(liveEl("span", "", "finished " + liveFmtClock(item.finishedAt, false)));
+      } else if (item.startedAt !== null) {
+        meta.appendChild(liveEl("span", "", "started " + liveFmtClock(item.startedAt, false)));
+        var elapsed = liveEl("span", "live-elapsed", liveFmtDur(liveNow() - item.startedAt));
+        meta.appendChild(elapsed);
+        liveList.ticks.push({ el: elapsed, startedAt: item.startedAt });
+      }
+      a.appendChild(meta);
+      if (item.cwd) a.appendChild(liveEl("div", "live-entry-cwd", item.cwd));
+      return a;
+    }
+
+    function liveRenderList() {
+      if (!liveRunningEl || !liveFinishedEl || !liveFinishedSection) return;
+      var model = liveListModel();
+      var sig = JSON.stringify(model);
+      if (sig === liveList.sig) {
+        liveTickElapsed();
+        return;
+      }
+      liveList.sig = sig;
+      liveList.ticks = [];
+      // Keep keyboard focus on the same entry across a rebuild.
+      var active = document.activeElement;
+      var focusHref = active && active.classList && active.classList.contains("live-entry") ? active.getAttribute("href") : null;
+      var runFrag = document.createDocumentFragment();
+      if (!model.running.length) {
+        runFrag.appendChild(liveEl("div", "live-empty", "Nothing running right now"));
+      } else {
+        model.running.forEach(function(item) { runFrag.appendChild(liveEntry(item, false)); });
+      }
+      liveRunningEl.textContent = "";
+      liveRunningEl.appendChild(runFrag);
+      liveFinishedEl.textContent = "";
+      model.finished.forEach(function(item) { liveFinishedEl.appendChild(liveEntry(item, true)); });
+      liveFinishedSection.hidden = model.finished.length === 0;
+      if (focusHref && livePanel) {
+        var links = livePanel.querySelectorAll("a.live-entry");
+        for (var i = 0; i < links.length; i++) {
+          if (links[i].getAttribute("href") === focusHref) { links[i].focus({ preventScroll: true }); break; }
+        }
+      }
+    }
+
+    function liveTickElapsed() {
+      if (!liveShown || !liveVisible()) return;
+      var now = liveNow();
+      if (!liveDetail) {
+        liveList.ticks.forEach(function(t) {
+          var text = liveFmtDur(now - t.startedAt);
+          if (t.el.textContent !== text) t.el.textContent = text;
+        });
+      } else if (liveHeadTick) {
+        var text = liveFmtDur(now - liveHeadTick.startedAt);
+        if (liveHeadTick.el.textContent !== text) liveHeadTick.el.textContent = text;
+      }
+    }
+
+    // ── Live: detail ──
+
+    function liveFindEntry(ref) {
+      var data = liveList.data;
+      if (!data) return null;
+      var pools = [
+        { type: "run", list: liveArr(data.runs) },
+        { type: "longjob", list: data.longjobs ? liveArr(data.longjobs.running) : [] },
+        { type: "longjob", list: data.longjobs ? liveArr(data.longjobs.finished) : [] },
+      ];
+      for (var p = 0; p < pools.length; p++) {
+        for (var i = 0; i < pools[p].list.length; i++) {
+          if (pools[p].list[i].ref === ref) return { type: pools[p].type, entry: pools[p].list[i] };
+        }
+      }
+      return null;
+    }
+
+    function liveRenderDetailHead() {
+      var d = liveDetail;
+      if (!d || !liveDetailTitle || !liveDetailMeta) return;
+      var found = liveFindEntry(d.ref);
+      if (found) d.known = found;
+      else found = d.known;
+      var entry = found ? found.entry : null;
+      var isJob = found ? found.type === "longjob" : d.ref.indexOf("lj:") === 0;
+      var title = entry ? (liveStr(entry.title) || liveStr(entry.name)) : "";
+      if (!title) title = isJob ? d.ref.slice(3) : "Run";
+      var model = entry ? (liveStr(entry.model) || "default model") : "";
+      var startedAt = entry ? liveNum(entry.startedAt) : null;
+      var finishedAt = entry ? liveNum(entry.finishedAt) : null;
+      var jobState = entry && isJob ? liveStr(entry.state) : "";
+      var exitCode = entry && isJob ? liveNum(entry.exitCode) : null;
+      var status = "running";
+      var statusClass = "live-st-running";
+      if (d.gone) { status = "no longer available"; statusClass = "live-st-ended"; }
+      else if (isJob && jobState && jobState !== "running") {
+        if (exitCode !== null) { status = "ended · exit " + exitCode; statusClass = exitCode === 0 ? "live-st-ok" : "live-st-bad"; }
+        else if (jobState === "stopped") { status = "ended · stopped, no exit code"; statusClass = "live-st-ended"; }
+        else { status = "ended"; statusClass = "live-st-ended"; }
+      } else if (d.ended) { status = "ended"; statusClass = "live-st-ended"; }
+      else if (!d.loaded) { status = "connecting…"; statusClass = "live-st-ended"; }
+      var running = statusClass === "live-st-running";
+      var sig = JSON.stringify([title, model, status, running ? startedAt : null, running ? null : finishedAt, isJob]);
+      if (sig === liveHeadSig) return;
+      liveHeadSig = sig;
+      liveHeadTick = null;
+      liveDetailTitle.textContent = title;
+      liveDetailMeta.textContent = "";
+      if (isJob) liveDetailMeta.appendChild(liveEl("span", "live-badge", "longjob"));
+      else if (entry && liveStr(entry.kind)) liveDetailMeta.appendChild(liveEl("span", "live-badge", entry.kind));
+      if (model) liveDetailMeta.appendChild(liveEl("span", "", model));
+      liveDetailMeta.appendChild(liveEl("span", "live-st " + statusClass, status));
+      if (running && startedAt !== null) {
+        var el = liveEl("span", "live-elapsed", liveFmtDur(liveNow() - startedAt));
+        liveDetailMeta.appendChild(el);
+        liveHeadTick = { el: el, startedAt: startedAt };
+      } else if (!running && startedAt !== null && finishedAt !== null) {
+        liveDetailMeta.appendChild(liveEl("span", "", "ran " + liveFmtDur(finishedAt - startedAt)));
+      }
+    }
+
+    function liveRenderDetailStatus() {
+      var d = liveDetail;
+      if (!d || !liveDetailStatus) return;
+      var text = "";
+      var cls = "live-status";
+      if (d.gone) { text = "This run is gone. Nothing more to show."; cls += " live-status-end"; }
+      else if (d.error) { text = d.error; cls += " live-status-error"; }
+      else if (!d.loaded) text = "Loading…";
+      else if (d.done) { text = d.count || !d.waiting ? "ended" : "ended before a session started"; cls += " live-status-end"; }
+      else if (d.waiting) { text = "waiting for the session to start…"; cls += " live-status-wait"; }
+      else if (!d.count) text = "No activity yet";
+      else { text = "following live"; cls += " live-status-live"; }
+      if (liveDetailStatus.textContent !== text) liveDetailStatus.textContent = text;
+      if (liveDetailStatus.className !== cls) liveDetailStatus.className = cls;
+    }
+
+    function liveResetStream(d) {
+      d.seen = new Set();
+      d.tools = new Map();
+      d.agentSlots = new Map();
+      d.count = 0;
+      d.lastMark = null;
+      d.forcePin = true;
+      if (liveEventsEl) liveEventsEl.textContent = "";
+      if (liveHistoryNote) liveHistoryNote.hidden = true;
+      liveShowNewBtn(false);
+    }
+
+    function liveOpenDetail(ref) {
+      liveCloseDetail();
+      var d = {
+        ref: ref, cursor: null, session: null, busy: false, timer: null,
+        loaded: false, waiting: false, ended: false, done: false, gone: false,
+        drains: 0, fails: 0, error: "", known: null,
+      };
+      liveDetail = d;
+      liveHeadSig = null;
+      liveResetStream(d);
+      liveRenderDetailHead();
+      liveRenderDetailStatus();
+      livePoll(d);
+    }
+
+    function liveCloseDetail() {
+      var d = liveDetail;
+      if (!d) return;
+      clearTimeout(d.timer);
+      d.timer = null;
+      liveDetail = null;
+      liveHeadTick = null;
+      liveShowNewBtn(false);
+    }
+
+    function liveSchedulePoll(d, delay) {
+      clearTimeout(d.timer);
+      d.timer = null;
+      if (d !== liveDetail || d.done || !liveVisible()) return;
+      d.timer = setTimeout(function() { d.timer = null; livePoll(d); }, delay);
+    }
+
+    function livePoll(d) {
+      if (d !== liveDetail || d.done || d.busy || !liveVisible()) return;
+      d.busy = true;
+      var url = "/api/live/transcript?ref=" + encodeURIComponent(d.ref);
+      if (d.cursor && d.session) {
+        url += "&cursor=" + encodeURIComponent(JSON.stringify(d.cursor)) + "&session=" + encodeURIComponent(d.session);
+      }
+      var status = 0;
+      fetch(url)
+        .then(function(res) {
+          status = res.status;
+          return res.json().catch(function() { return null; });
+        })
+        .then(function(body) {
+          d.busy = false;
+          if (d !== liveDetail) return;
+          if (status === 404) {
+            d.gone = true;
+            d.done = true;
+            d.error = "";
+            liveRenderDetailHead();
+            liveRenderDetailStatus();
+            return;
+          }
+          if (status !== 200 || !body || body.ok !== true) {
+            throw new Error(body && typeof body.error === "string" ? body.error + " (HTTP " + status + ")" : "HTTP " + status);
+          }
+          liveHandleChunk(d, body);
+        })
+        .catch(function(err) {
+          d.busy = false;
+          if (d !== liveDetail) return;
+          d.fails += 1;
+          var delay = Math.min(LIVE_FOLLOW_MS * Math.pow(2, d.fails), 20000);
+          d.error = "Connection problem: " + liveErrText(err) + ". Retrying in " + Math.round(delay / 1000) + "s…";
+          var pin = liveNearBottom();
+          liveRenderDetailStatus();
+          if (pin) liveScrollBottom();
+          liveSchedulePoll(d, delay);
+        });
+    }
+
+    function liveHandleChunk(d, body) {
+      var pin = d.forcePin || liveNearBottom();
+      d.fails = 0;
+      d.error = "";
+      d.loaded = true;
+      if (body.reset === true) {
+        liveResetStream(d);
+        pin = true;
+      }
+      d.waiting = body.state === "waiting";
+      if (typeof body.session === "string") d.session = body.session;
+      if (body.cursor && typeof body.cursor === "object") d.cursor = body.cursor;
+      if (body.historyTruncated === true && liveHistoryNote) liveHistoryNote.hidden = false;
+      var added = liveAppendEvents(d, Array.isArray(body.events) ? body.events : []);
+      d.ended = body.ended === true;
+      var more = body.more === true;
+      var delay = LIVE_FOLLOW_MS;
+      if (more) {
+        delay = 0;
+      } else if (d.ended) {
+        // One extra poll after the end drains whatever was still being written.
+        if (d.drains >= 1) d.done = true;
+        else d.drains += 1;
+      } else {
+        d.drains = 0;
+      }
+      liveRenderDetailHead();
+      liveRenderDetailStatus();
+      if (pin) liveScrollBottom();
+      else if (added) liveShowNewBtn(true);
+      if (!more) d.forcePin = false;
+      liveSchedulePoll(d, delay);
+    }
+
+    function liveAppendEvents(d, events) {
+      if (!liveEventsEl) return 0;
+      var frag = document.createDocumentFragment();
+      var added = 0;
+      for (var i = 0; i < events.length; i++) {
+        var ev = events[i];
+        if (!ev || typeof ev !== "object" || typeof ev.id !== "string" || d.seen.has(ev.id)) continue;
+        d.seen.add(ev.id);
+        var node = liveRenderEvent(d, ev);
+        if (node) {
+          frag.appendChild(node);
+          added += 1;
+        }
+      }
+      if (added) {
+        d.count += added;
+        liveEventsEl.appendChild(frag);
+      }
+      return added;
+    }
+
+    // Twelve well separated hues (reds are left to errors). The slot comes from a hash of
+    // the agent id, so it is stable across reloads; if two agents in one view land on the
+    // same slot, the later one moves to the next free slot so they stay distinguishable.
+    function liveAgentColor(d, id) {
+      var slot = d.agentSlots.get(id);
+      if (slot === undefined) {
+        var h = 2166136261;
+        for (var i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619) >>> 0;
+        slot = h % 12;
+        var taken = Array.from(d.agentSlots.values());
+        for (var n = 0; n < 12 && taken.indexOf(slot) !== -1; n++) slot = (slot + 5) % 12;
+        d.agentSlots.set(id, slot);
+      }
+      return "hsl(" + (30 + slot * 25) + ", 72%, 68%)";
+    }
+
+    function liveTimeEl(ts) {
+      var n = liveNum(ts);
+      if (n === null || n <= 0) return null;
+      var text = liveFmtClock(n, true);
+      return text ? liveEl("span", "live-ev-time", text) : null;
+    }
+
+    function liveIsLong(text) {
+      if (text.length > LIVE_LONG_CHARS) return true;
+      var lines = 1;
+      for (var i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+        lines += 1;
+        if (lines > LIVE_LONG_LINES) return true;
+      }
+      return false;
+    }
+
+    // Long text shows its first lines with a toggle; the choice lives in this element only,
+    // and events are never re-rendered, so a later poll cannot collapse it again.
+    function liveCollapsible(text, cls) {
+      var wrap = liveEl("div", "live-collapsible");
+      var pre = liveEl("pre", "live-pre" + (cls ? " " + cls : ""));
+      wrap.appendChild(pre);
+      if (!liveIsLong(text)) {
+        pre.textContent = text;
+        return wrap;
+      }
+      var lines = text.split("\n");
+      var preview = lines.slice(0, LIVE_LONG_LINES).join("\n");
+      if (preview.length > LIVE_LONG_CHARS) preview = preview.slice(0, LIVE_LONG_CHARS);
+      preview += " …";
+      var label = lines.length > 1 ? lines.length + " lines" : text.length + " chars";
+      var btn = liveEl("button", "live-more");
+      btn.type = "button";
+      var open = false;
+      function paint() {
+        pre.textContent = open ? text : preview;
+        btn.textContent = open ? "show less" : "show all (" + label + ")";
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        wrap.classList.toggle("live-open", open);
+      }
+      btn.addEventListener("click", function() {
+        open = !open;
+        paint();
+      });
+      paint();
+      wrap.appendChild(btn);
+      return wrap;
+    }
+
+    function liveHead(agent, label, labelCls, ts) {
+      var head = liveEl("div", "live-ev-head");
+      if (agent) {
+        var chipText = liveStr(agent.label) || liveStr(agent.id) || "subagent";
+        if (liveStr(agent.agentType)) chipText += " · " + agent.agentType;
+        head.appendChild(liveEl("span", "live-chip", chipText));
+      }
+      if (label) head.appendChild(liveEl("span", "live-ev-label" + (labelCls ? " " + labelCls : ""), label));
+      var time = liveTimeEl(ts);
+      if (time) head.appendChild(time);
+      return head;
+    }
+
+    function liveRenderEvent(d, ev) {
+      var kind = liveStr(ev.kind);
+      var text = liveStr(ev.text);
+      var agent = ev.agent && typeof ev.agent === "object" ? ev.agent : null;
+      var agentKey = agent ? liveStr(agent.id) : "";
+      var mark = kind === "thinking" && !text ? "think:" + agentKey : null;
+      if (mark && d.lastMark === mark) return null;
+      d.lastMark = mark;
+
+      var row = liveEl("div", "live-ev");
+      if (agent) {
+        row.classList.add("live-ev-sub");
+        row.style.setProperty("--live-agent", liveAgentColor(d, agentKey));
+      }
+
+      if (kind === "prompt") {
+        row.classList.add("live-ev-prompt");
+        row.appendChild(liveHead(agent, "Prompt", "", ev.ts));
+        row.appendChild(liveCollapsible(text, "live-pre-prompt"));
+      } else if (kind === "text") {
+        row.classList.add("live-ev-text");
+        row.appendChild(liveHead(agent, "", "", ev.ts));
+        row.appendChild(liveEl("div", "live-text", text));
+      } else if (kind === "thinking") {
+        if (!text) {
+          row.classList.add("live-ev-thinkmark");
+          if (agent) row.appendChild(liveHead(agent, "", "", 0));
+          row.appendChild(liveEl("span", "live-thinkmark", "thinking…"));
+        } else {
+          row.classList.add("live-ev-thinking");
+          if (agent) row.appendChild(liveHead(agent, "", "", 0));
+          var think = liveEl("details", "live-fold");
+          var thinkSum = liveEl("summary", "live-fold-sum");
+          thinkSum.appendChild(liveEl("span", "live-ev-label", "Thinking"));
+          var thinkTime = liveTimeEl(ev.ts);
+          if (thinkTime) thinkSum.appendChild(thinkTime);
+          think.appendChild(thinkSum);
+          think.appendChild(liveEl("pre", "live-pre live-pre-think", text));
+          row.appendChild(think);
+        }
+      } else if (kind === "tool_use") {
+        row.classList.add("live-ev-tool");
+        var toolName = liveStr(ev.toolName) || "tool";
+        if (liveStr(ev.toolUseId)) d.tools.set(ev.toolUseId, toolName);
+        if (agent) row.appendChild(liveHead(agent, "", "", 0));
+        var tool = liveEl("details", "live-fold");
+        var toolSum = liveEl("summary", "live-fold-sum");
+        toolSum.appendChild(liveEl("span", "live-tool-name", toolName));
+        toolSum.appendChild(liveEl("span", "live-tool-summary", liveShortSummary(liveStr(ev.summary))));
+        var toolTime = liveTimeEl(ev.ts);
+        if (toolTime) toolSum.appendChild(toolTime);
+        tool.appendChild(toolSum);
+        tool.appendChild(liveEl("pre", "live-pre live-pre-input", text || "(no input)"));
+        row.appendChild(tool);
+      } else if (kind === "tool_result") {
+        row.classList.add("live-ev-result");
+        var isError = ev.isError === true;
+        if (isError) row.classList.add("live-ev-error");
+        var forTool = liveStr(ev.toolUseId) ? d.tools.get(ev.toolUseId) : "";
+        var resLabel = "↳ " + (isError ? "error" : "result") + (forTool ? " · " + forTool : "");
+        row.appendChild(liveHead(agent, resLabel, isError ? "live-ev-label-error" : "", ev.ts));
+        if (text) row.appendChild(liveCollapsible(text, "live-pre-result"));
+        else row.appendChild(liveEl("div", "live-quiet", "(no output)"));
+        if (ev.truncated === true) {
+          var full = liveNum(ev.fullLength);
+          row.appendChild(liveEl("div", "live-quiet", "truncated by server" + (full !== null ? ", " + full + " chars total" : "")));
+        }
+      } else {
+        row.classList.add("live-ev-system");
+        if (agent) row.appendChild(liveHead(agent, "", "", 0));
+        row.appendChild(liveEl("span", "live-system", text || kind || "event"));
+      }
+      return row;
+    }
+
+    // ── Live: scrolling ──
+
+    function liveNearBottom() {
+      var doc = document.documentElement;
+      return window.innerHeight + window.scrollY >= doc.scrollHeight - LIVE_PIN_PX;
+    }
+
+    function liveScrollBottom() {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      liveShowNewBtn(false);
+    }
+
+    function liveShowNewBtn(on) {
+      if (liveNewBtn) liveNewBtn.hidden = !on;
+    }
+
+    if (liveNewBtn) liveNewBtn.addEventListener("click", liveScrollBottom);
+
+    window.addEventListener("scroll", function() {
+      if (liveDetail && liveNewBtn && !liveNewBtn.hidden && liveNearBottom()) liveShowNewBtn(false);
+    }, { passive: true });
+
+    // ── Live: wiring ──
+
+    if (livePanel) {
+      livePanel.addEventListener("click", function(e) {
+        var link = e.target && e.target.closest ? e.target.closest("a.live-entry") : null;
+        if (link) liveInAppNav = true;
+      });
+    }
+
+    if (liveBackBtn) {
+      liveBackBtn.addEventListener("click", function(e) {
+        // Opened from the list: step back in history so the phone back button and this
+        // button agree. Opened by URL: there is no list entry behind us, so follow the link.
+        if (liveInAppNav && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+          e.preventDefault();
+          liveInAppNav = false;
+          history.back();
+        }
+      });
+    }
+
+    if (tabLiveBtn) {
+      tabLiveBtn.addEventListener("click", function() {
+        liveInAppNav = false;
+        if (location.hash !== "#live") location.hash = "#live";
+        else liveRoute();
+      });
+    }
+
+    window.addEventListener("hashchange", liveRoute);
+    window.addEventListener("popstate", liveRoute);
+
+    document.addEventListener("visibilitychange", function() {
+      if (!liveShown) return;
+      if (!liveVisible()) {
+        clearTimeout(liveList.timer);
+        liveList.timer = null;
+        if (liveDetail) { clearTimeout(liveDetail.timer); liveDetail.timer = null; }
+        return;
+      }
+      if (!liveList.busy) liveScheduleList(0);
+      if (liveDetail && !liveDetail.busy) liveSchedulePoll(liveDetail, 0);
+    });
+
+    setInterval(liveTickElapsed, 1000);
+
+    if (liveParseHash().live) liveRoute();`;
