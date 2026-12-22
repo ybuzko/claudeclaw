@@ -13,6 +13,7 @@ import { peekSession } from "../sessions";
 import { peekThreadSession } from "../sessionManager";
 import { handleInject, parseInjectBody } from "./services/inject";
 import { buildLiveList, readLiveTranscript } from "./services/live";
+import { listTopics, readTopicMessages } from "./services/topics";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 
@@ -207,7 +208,7 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
 
       if (url.pathname === "/api/sessions" && req.method === "GET") {
         try {
-          return json(await listSessions());
+          return json(await listSessions({ discordChannelNames: opts.getSnapshot().settings.discord?.channelNames }));
         } catch (err) {
           return json({ ok: false, error: String(err) });
         }
@@ -262,6 +263,33 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
         } catch {
           // Never echo internals (paths) back to the client.
           return json({ ok: false, error: "transcript read failed" }, 500);
+        }
+      }
+
+      // Chats view (read-only). Both routes sit behind the /api/* token check above.
+      if (url.pathname === "/api/topics" && req.method === "GET") {
+        try {
+          return json(await listTopics({ discordChannelNames: opts.getSnapshot().settings.discord?.channelNames }));
+        } catch {
+          return json({ ok: false, error: "topic list failed" }, 500);
+        }
+      }
+
+      if (url.pathname === "/api/topics/messages" && req.method === "GET") {
+        try {
+          const result = await readTopicMessages(
+            url.searchParams.get("key"),
+            {
+              before: url.searchParams.get("before"),
+              session: url.searchParams.get("session"),
+              limit: url.searchParams.get("limit"),
+            },
+            { discordChannelNames: opts.getSnapshot().settings.discord?.channelNames },
+          );
+          return json(result.body, result.status);
+        } catch {
+          // Never echo internals (paths) back to the client.
+          return json({ ok: false, error: "topic read failed" }, 500);
         }
       }
 

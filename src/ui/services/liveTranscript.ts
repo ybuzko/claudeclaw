@@ -66,9 +66,9 @@ export function projectSlug(cwd: string): string {
 }
 
 /** Read-only, refusing to follow a symlink in the final path component. */
-const READ_NOFOLLOW = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
+export const READ_NOFOLLOW = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
 
-function projectsRoot(): string {
+export function projectsRoot(): string {
   const base = process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), ".claude");
   return join(base, "projects");
 }
@@ -277,7 +277,7 @@ function isNoisePrefix(head: string): boolean {
   return !REAL_TYPES.has(head.slice(TYPE_PREFIX.length, end));
 }
 
-function isNoiseBuffer(buf: Buffer): boolean {
+export function isNoiseBuffer(buf: Buffer): boolean {
   if (buf.length < TYPE_PREFIX_BYTES.length) return false;
   if (buf.compare(TYPE_PREFIX_BYTES, 0, TYPE_PREFIX_BYTES.length, 0, TYPE_PREFIX_BYTES.length) !== 0) return false;
   return isNoisePrefix(buf.toString("latin1", 0, Math.min(buf.length, 64)));
@@ -446,7 +446,7 @@ function parseLineBuffer(buf: Buffer, agent: LiveAgentRef | null): LiveEvent[] {
 // File reading
 // ---------------------------------------------------------------------------
 
-async function readAt(fh: FileHandle, position: number, length: number): Promise<Buffer> {
+export async function readAt(fh: FileHandle, position: number, length: number): Promise<Buffer> {
   const buf = Buffer.allocUnsafe(length);
   let got = 0;
   while (got < length) {
@@ -768,7 +768,7 @@ function mergeByTime(streams: LiveEvent[][]): LiveEvent[] {
   return keyed.map((k) => k.ev);
 }
 
-async function openForRead(path: string): Promise<{ fh: FileHandle; size: number; mtimeMs: number } | null> {
+export async function openForRead(path: string): Promise<{ fh: FileHandle; size: number; mtimeMs: number } | null> {
   let fh: FileHandle;
   try {
     fh = await open(path, READ_NOFOLLOW);

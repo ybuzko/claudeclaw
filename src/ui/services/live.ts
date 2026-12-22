@@ -6,6 +6,7 @@
  * session id found there is turned into a transcript path (inside the Claude projects root).
  */
 import { getLiveRun, listLiveRuns } from "../../liveRuns";
+import { lookupChatTitle, lookupTopicName, readTopicNames, type TopicNamesData } from "../../topicNames";
 import { getLongjob, listLongjobs } from "./longjobs";
 import { parseCursor, readTranscriptChunk, resolveTranscriptPath } from "./liveTranscript";
 import {
@@ -26,6 +27,10 @@ export interface LiveRunEntry extends LiveRun {
 
 export interface LongjobEntry extends LongjobInfo {
   ref: string;
+  /** Topic the job reports to: its learned name, or "topic 2038". Only when `thread` is a Telegram thread. */
+  threadTitle?: string;
+  /** Key of that topic in the Chats view (`tg:<chatId>:<threadId>`). */
+  topicKey?: string;
 }
 
 export interface LiveListResponse {
@@ -63,31 +68,55 @@ const KIND_LABELS: Record<string, string> = {
   compact: "Compaction",
 };
 
-/** `tg:<chat>:<thread>` → "topic <thread>"; `tg:<chat>` → "chat <chat>"; other keys as they are. */
-function describeThread(threadId: string): string {
+/**
+ * `tg:<chat>:<thread>` → the topic's learned name, else "topic <thread>"; `tg:<chat>` → the
+ * group's title, else "chat <chat>"; other keys as they are. `names` is the topic-names
+ * store when the caller has it (it is optional so the function stays synchronous).
+ */
+export function describeThread(threadId: string, names?: TopicNamesData | null): string {
   const tg = /^tg:(-?\d+)(?::(\d+))?$/.exec(threadId);
-  if (tg) return tg[2] ? `topic ${tg[2]}` : `chat ${tg[1]}`;
-  return threadId;
+  if (!tg) return threadId;
+  if (tg[2]) return (names && lookupTopicName(names, tg[1], tg[2])) || `topic ${tg[2]}`;
+  return (names && lookupChatTitle(names, tg[1])) || `chat ${tg[1]}`;
 }
 
-export function describeRun(run: LiveRun): string {
+export function describeRun(run: LiveRun, names?: TopicNamesData | null): string {
   const label = KIND_LABELS[run.kind];
   const parts: string[] = [];
   if (run.kind === "job") parts.push(`Job · ${run.name}`);
   else if (label) parts.push(label);
   else parts.push(run.name || "Run");
   // A job's thread key is its own name (or agent:<name>), which adds nothing.
-  if (run.threadId && run.kind !== "job") parts.push(describeThread(run.threadId));
+  if (run.threadId && run.kind !== "job") parts.push(describeThread(run.threadId, names));
   if (run.agentName) parts.push(`agent ${run.agentName}`);
   return parts.join(" · ");
 }
 
+/** `<chatId>:<threadId>` as longjobs record it. Anything else is not linked to a topic. */
+const LONGJOB_THREAD_RE = /^-?\d{1,20}:\d{1,20}$/;
+
+/** The list entry for a longjob: its ref, plus the topic it reports to when that is known. */
+export function toLongjobEntry(job: LongjobInfo, names?: TopicNamesData | null): LongjobEntry {
+  const entry: LongjobEntry = { ...job, ref: `lj:${job.name}` };
+  if (typeof job.thread === "string" && LONGJOB_THREAD_RE.test(job.thread)) {
+    entry.topicKey = `tg:${job.thread}`;
+    entry.threadTitle = describeThread(entry.topicKey, names);
+  }
+  return entry;
+}
+
+export function toLiveRunEntry(run: LiveRun, names?: TopicNamesData | null): LiveRunEntry {
+  return { ...run, ref: `run:${run.id}`, title: describeRun(run, names) };
+}
+
 export async function buildLiveList(now: number = Date.now()): Promise<LiveListResponse> {
-  const runs = listLiveRuns().map((run) => ({ ...run, ref: `run:${run.id}`, title: describeRun(run) }));
+  // Never throws; a host without the file gets the numeric fallbacks.
+  const names = await readTopicNames();
+  const runs = listLiveRuns().map((run) => toLiveRunEntry(run, names));
   let longjobs: LiveListResponse["longjobs"] = { available: false, running: [], finished: [] };
   try {
     const found = await listLongjobs({ now });
-    const withRef = (job: LongjobInfo): LongjobEntry => ({ ...job, ref: `lj:${job.name}` });
+    const withRef = (job: LongjobInfo): LongjobEntry => toLongjobEntry(job, names);
     longjobs = {
       available: found.available,
       running: found.running.map(withRef),
