@@ -2625,6 +2625,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
           (Array.isArray(body.events) ? body.events : []).forEach(function(ev) { tcActRow(act, act.past, ev); });
           tcActNote(act, body.cut === true ? "Long turn: only its last part is shown." : act.rows ? "" : "Nothing recorded.");
           if (pin && act.live) tcScrollBottom();
+          else v.pinned = tcNearBottom(); // the rows pushed the end away: stay where it was opened
         })
         .catch(function(err) {
           act.loading = false;
@@ -2743,8 +2744,11 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
 
     function tcSizeInput() {
       if (!tcInput) return;
+      // Measuring shrinks the box for a moment, which makes the browser move the chat above it.
+      var top = tcScrollEl ? tcScrollEl.scrollTop : 0;
       tcInput.style.height = "auto";
       tcInput.style.height = Math.min(tcInput.scrollHeight, 200) + "px";
+      if (tcScrollEl && tcScrollEl.scrollTop !== top) tcScrollEl.scrollTop = top;
     }
 
     function tcLoadDraft(key) {

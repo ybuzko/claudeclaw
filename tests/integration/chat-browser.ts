@@ -24,7 +24,7 @@ const act = (at: number) => line("user", telegramPrompt("Can you check why the n
   + line("assistant", [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "tail -n 50 backup.log" } }], at + 5000)
   + line("user", [{ type: "tool_result", tool_use_id: "t1", content: "step 1 ok\nstep 2 ok 312s" }], at + 9000)
   + line("assistant", [{ type: "text", text: "Step 2 takes five minutes: it copies the photo folder in full every night." }], at + 100_000);
-const chat = await startWebChat({ env: { FAKE_STEP_MS: "700" }, topics: names.map((title, i) => ({ thread: 7 + i, title, lines: i === 0 ? long + act(T) : exchange(`About ${title.toLowerCase()}`, `Notes on ${title.toLowerCase()} are up to date.`, now - (i + 1) * 3_000_000) })) });
+const chat = await startWebChat({ env: { FAKE_STEP_MS: "1000" }, topics: names.map((title, i) => ({ thread: 7 + i, title, lines: i === 0 ? long + act(T) : exchange(`About ${title.toLowerCase()}`, `Notes on ${title.toLowerCase()} are up to date.`, now - (i + 1) * 3_000_000) })) });
 const browser = await chromium.launch({ executablePath: exe });
 try {
   const ctx = await browser.newContext({ viewport: { width, height: wide ? 900 : 844 }, ...(wide ? {} : { hasTouch: true, isMobile: true }) });
@@ -76,6 +76,35 @@ try {
   const size = page.viewportSize();
   for (const w of [500, 1200, 700, width]) { await page.setViewportSize({ width: w, height: 700 }); await page.waitForTimeout(120); ok(`at the bottom after resizing to ${w}`, (await m()).fromBottom < 3, await m()); }
   await page.setViewportSize(size); await page.waitForTimeout(120);
+  // typing several lines keeps the bottom; what the reader unfolds at the end stays in view
+  const box = page.locator("#chat-topic-input");
+  await box.focus();
+  for (let i = 1; i <= 7; i++) { await page.keyboard.type("line " + i); await page.keyboard.press("Shift+Enter"); }
+  await page.keyboard.type("last");
+  await page.waitForTimeout(150);
+  ok("at the bottom after typing eight lines", (await m()).fromBottom < 3, await m());
+  await box.fill("");
+  let bigTurn = line("user", telegramPrompt("Run them all"), Date.now());
+  for (let i = 0; i < 20; i++) bigTurn += line("assistant", [{ type: "tool_use", id: "big" + i, name: "Bash", input: { command: "echo " + i } }], Date.now());
+  arrive(chat, 7, bigTurn + line("assistant", [{ type: "text", text: "All ran." }], Date.now()));
+  await page.waitForFunction(() => document.querySelector("#chat-topic-messages")!.textContent!.includes("All ran."), null, { timeout: 8000 });
+  await page.reload(); // folded, so that opening it has to load the detail
+  await page.waitForSelector("#chat-topic-messages .tc-act-sum");
+  await page.waitForTimeout(300);
+  const lastFold = page.locator(".tc-act-sum").last();
+  await lastFold.click();
+  await page.waitForFunction(() => { const all = document.querySelectorAll(".tc-act-body"); return all[all.length - 1].querySelectorAll(".live-ev").length >= 20; });
+  const foldTop = async () => (await m()).top; // a new width re-wraps the text above, the scroll position must not change
+  const was = await foldTop();
+  await page.setViewportSize({ width: width - 10, height: size.height - 20 });
+  await box.focus();
+  await page.keyboard.type("a"); await page.keyboard.press("Shift+Enter"); await page.keyboard.type("b");
+  await page.waitForTimeout(200);
+  ok("an unfolded turn stays put on resize and typing", (await foldTop()) === was, [was, await foldTop()]);
+  await page.setViewportSize(size);
+  await box.fill("");
+  await lastFold.click();
+  await page.locator("#chat-topic-scroll").evaluate((s: any) => { s.scrollTop = s.scrollHeight; });
   // drafts across topics and reload
   const input = page.locator("#chat-topic-input");
   await input.fill("half written");
@@ -89,13 +118,12 @@ try {
   await input.fill("What is in this folder?");
   if (wide) { await input.press("Shift+Enter"); ok("Shift+Enter adds a line", (await input.inputValue()).includes("\n")); await input.fill("What is in this folder?"); await input.press("Enter"); }
   else await page.locator("#chat-topic-send").click();
+  arrive(chat, 10, exchange("Any news?", "The site is live.", Date.now()));
   ok("shown at once", (await page.locator("#chat-topic-outbox .tc-msg").count()) === 1 && (await input.inputValue()) === "");
   await page.locator(".tc-act-live .live-ev-thinking").waitFor({ timeout: 9000 });
   ok("running turn is open", await page.locator(".tc-act-live .tc-act-body").isVisible());
   await page.locator(".tc-act-live", { hasText: "ls -la" }).waitFor({ timeout: 9000 });
-  arrive(chat, 10, exchange("Any news?", "The site is live.", Date.now()));
   if (wide) await page.locator(".tc-row", { hasText: "Family site" }).locator(".tc-unread:visible").waitFor({ timeout: 9000 }).catch(() => ok("unread during run", false));
-  if (shot && !(await page.locator(".tc-act-live").count())) { await page.locator(".tc-act-sum").last().click(); await page.waitForTimeout(300); }
   if (shot) await page.screenshot({ path: shot });
   await page.waitForFunction(() => document.querySelector("#chat-topic-messages")!.textContent!.includes("echo: What is in this folder?"), null, { timeout: 12000 });
   await page.waitForFunction(() => !document.querySelector(".tc-act-live") && !document.querySelector("#chat-topic-outbox .tc-msg"), null, { timeout: 9000 }).catch(() => ok("turn folds", false));
