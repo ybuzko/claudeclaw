@@ -27,7 +27,7 @@ export function htmlPage(): string {
 ${pageStyles}
   </style>
 </head>
-<body>
+<body class="live-active">
   <div class="grain" aria-hidden="true"></div>
   <a
     class="repo-cta"
@@ -113,12 +113,12 @@ ${pageStyles}
   </section>
   <main class="stage">
     <nav class="tab-nav" role="tablist" aria-label="Main navigation">
-      <button class="tab-btn tab-btn-active" id="tab-dashboard" type="button" role="tab" aria-selected="true" aria-controls="dashboard-panel">Dashboard</button>
+      <button class="tab-btn tab-btn-active" id="tab-live" type="button" role="tab" aria-selected="true" aria-controls="live-panel">Live</button>
       <button class="tab-btn" id="tab-chat" type="button" role="tab" aria-selected="false" aria-controls="chat-panel">Chat</button>
       <button class="tab-btn" id="tab-usage" type="button" role="tab" aria-selected="false" aria-controls="usage-panel">Usage</button>
-      <button class="tab-btn" id="tab-live" type="button" role="tab" aria-selected="false" aria-controls="live-panel">Live</button>
+      <button class="tab-btn" id="tab-dashboard" type="button" role="tab" aria-selected="false" aria-controls="dashboard-panel">Dashboard</button>
     </nav>
-    <div id="dashboard-panel">
+    <div id="dashboard-panel" hidden>
     <section class="hero">
       <div class="logo-art" role="img" aria-label="Lobster ASCII art logo">
         <div class="logo-top"><span>🦞</span><span>🦞</span></div>
@@ -197,7 +197,7 @@ ${pageStyles}
         </div>
       </section>
     </div>
-    <div id="live-panel" class="live-panel" hidden>
+    <div id="live-panel" class="live-panel">
       <div id="live-list-view">
         <div class="live-inline-error" id="live-list-error" role="status" hidden></div>
         <section class="live-section" aria-labelledby="live-running-title">
@@ -226,48 +226,65 @@ ${pageStyles}
       </div>
     </div>
     <div id="chat-panel" class="chat-panel" hidden>
-      <div class="chat-layout">
-        <div class="chat-sidebar" id="chat-sidebar">
-          <div class="chat-sidebar-header">
-            <h3>Sessions</h3>
-            <button id="new-session-btn" class="new-session-btn" type="button">+ New</button>
-          </div>
-          <div id="session-list" class="session-list">
-            <div class="session-loading">Loading…</div>
-          </div>
+      <div id="chat-list-view">
+        <div class="live-inline-error" id="chat-list-error" role="status" hidden></div>
+        <div id="chat-list" class="tc-list">
+          <div class="live-empty">Loading…</div>
         </div>
-        <div class="chat-main">
-          <div id="chat-history-banner" class="chat-history-banner" hidden>
-            Viewing history — new messages go to current session
+      </div>
+      <div id="chat-topic-view" hidden>
+        <div class="tc-head" id="chat-topic-head">
+          <div class="tc-head-row">
+            <a class="live-back" id="chat-topic-back" href="#chat" aria-label="Back to the list of chats">← Back</a>
+            <div class="live-detail-info">
+              <div class="live-detail-title" id="chat-topic-title"></div>
+              <div class="tc-head-sub" id="chat-topic-subtitle"></div>
+            </div>
           </div>
-          <div id="load-more-container" class="load-more-container" hidden>
-            <button id="load-more-btn" class="load-more-btn" type="button">Load older messages</button>
+          <a class="tc-run-banner" id="chat-topic-run" href="#live" hidden></a>
+          <details class="tc-jobs" id="chat-topic-jobs" hidden>
+            <summary class="tc-jobs-sum" id="chat-topic-jobs-sum"></summary>
+            <div class="tc-jobs-list" id="chat-topic-jobs-list"></div>
+          </details>
+        </div>
+        <div class="tc-older" id="chat-topic-older" hidden></div>
+        <div class="tc-messages" id="chat-topic-messages" role="log" aria-label="Chat history"></div>
+        <div class="live-status" id="chat-topic-status" role="status"></div>
+        <button class="live-new-activity" id="chat-topic-new" type="button" hidden>↓ New messages</button>
+      </div>
+      <div id="chat-web-view" class="chat-web" hidden>
+        <div class="tc-web-head">
+          <a class="live-back" id="chat-web-back" href="#chat" aria-label="Back to the list of chats">← Back</a>
+          <div class="live-detail-info">
+            <div class="live-detail-title">Web chat</div>
+            <div class="tc-head-sub">Global session</div>
           </div>
-          <div id="chat-messages" class="chat-messages"></div>
-          <div class="chat-input-area">
-            <form id="chat-form" class="chat-form">
-              <input
-                type="file"
-                id="chat-file-input"
-                multiple
-                style="display:none"
-                accept="text/plain,text/html,text/css,text/javascript,text/typescript,text/x-python,text/csv,text/xml,text/markdown,application/json,application/yaml,application/toml,image/jpeg,image/png,image/gif,image/webp,.js,.ts,.py,.json,.yaml,.yml,.md,.txt,.csv,.xml,.sh,.sql,.toml,.ini,.env,.log"
-              />
-              <textarea
-                id="chat-input"
-                class="chat-input"
-                placeholder="Message Claude..."
-                rows="1"
-                autocomplete="off"
-              ></textarea>
-              <div id="chat-attachments" class="chat-attachments" hidden></div>
-              <button id="chat-attach" class="chat-attach" type="button" title="Attach files">📎</button>
-              <button id="chat-cancel" class="chat-cancel" type="button" hidden>Cancel</button>
-              <button id="chat-send" class="chat-send" type="submit">Send</button>
-            </form>
-          </div>
-        </div><!-- chat-main -->
-      </div><!-- chat-layout -->
+          <a class="tc-web-history" id="chat-web-history" href="#chat/web/history">History</a>
+        </div>
+        <div id="chat-messages" class="chat-messages"></div>
+        <div class="chat-input-area">
+          <form id="chat-form" class="chat-form">
+            <input
+              type="file"
+              id="chat-file-input"
+              multiple
+              style="display:none"
+              accept="text/plain,text/html,text/css,text/javascript,text/typescript,text/x-python,text/csv,text/xml,text/markdown,application/json,application/yaml,application/toml,image/jpeg,image/png,image/gif,image/webp,.js,.ts,.py,.json,.yaml,.yml,.md,.txt,.csv,.xml,.sh,.sql,.toml,.ini,.env,.log"
+            />
+            <textarea
+              id="chat-input"
+              class="chat-input"
+              placeholder="Message Claude..."
+              rows="1"
+              autocomplete="off"
+            ></textarea>
+            <div id="chat-attachments" class="chat-attachments" hidden></div>
+            <button id="chat-attach" class="chat-attach" type="button" title="Attach files">📎</button>
+            <button id="chat-cancel" class="chat-cancel" type="button" hidden>Cancel</button>
+            <button id="chat-send" class="chat-send" type="submit">Send</button>
+          </form>
+        </div>
+      </div>
     </div>
   </main>
 
