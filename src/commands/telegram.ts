@@ -17,6 +17,7 @@ import { resolveSkillPrompt, listSkills } from "../skills";
 import { mkdir } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
+import { extractTopicNameEvents, isForumServiceMessage, learnTopicNameEvents } from "../topicNames";
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
 
@@ -97,10 +98,27 @@ interface TelegramMessage {
   /** Set by the album coalescer: the album's other items, merged into this one. */
   albumMessages?: TelegramMessage[];
   from?: TelegramUser;
-  reply_to_message?: { message_id?: number; from?: TelegramUser; text?: string; caption?: string };
+  reply_to_message?: {
+    message_id?: number;
+    from?: TelegramUser;
+    text?: string;
+    caption?: string;
+    /** Inside a forum topic, a message that replies to nothing still "replies" to the
+     *  topic's creation service message; this carries the topic's ORIGINAL name. */
+    forum_topic_created?: { name?: string; icon_color?: number; icon_custom_emoji_id?: string };
+  };
   quote?: { text?: string };
-  chat: { id: number; type: string };
+  chat: { id: number; type: string; title?: string; is_forum?: boolean };
   message_thread_id?: number;
+  /** True when the message was sent inside a forum topic. */
+  is_topic_message?: boolean;
+  // Forum service messages: bookkeeping, never user content (see interceptForumMessage).
+  forum_topic_created?: { name: string; icon_color?: number; icon_custom_emoji_id?: string };
+  forum_topic_edited?: { name?: string; icon_custom_emoji_id?: string };
+  forum_topic_closed?: Record<string, never>;
+  forum_topic_reopened?: Record<string, never>;
+  general_forum_topic_hidden?: Record<string, never>;
+  general_forum_topic_unhidden?: Record<string, never>;
   text?: string;
   caption?: string;
   photo?: TelegramPhotoSize[];
@@ -1274,7 +1292,33 @@ function flushAlbum(key: string): void {
   runHandler({ ...base, albumMessages: rest, mergedMessageIds: rest.map((i) => i.message_id) });
 }
 
+/**
+ * First stop for every incoming message, before coalescing and before
+ * handleMessage: record any forum topic name / group title the message carries
+ * (fire-and-forget; a failure there never affects message handling), and report
+ * whether the message is a forum service message ("topic created", "topic
+ * renamed", "topic closed", ...). Those carry no user content, so the caller
+ * drops them: they must not start a run, flush a pending split, or join an album.
+ * An ordinary topic message is NOT a service message even though its
+ * reply_to_message contains forum_topic_created.
+ */
+export function interceptForumMessage(m: TelegramMessage): boolean {
+  try {
+    const learned = extractTopicNameEvents(m);
+    if (learned.events.length > 0 || learned.chatTitle !== undefined) {
+      void learnTopicNameEvents(learned).catch(() => {});
+    }
+  } catch (err) {
+    console.error(`[Telegram] topic-name learning failed: ${err instanceof Error ? err.message : err}`);
+  }
+  return isForumServiceMessage(m);
+}
+
 function dispatchIncoming(m: TelegramMessage): void {
+  if (interceptForumMessage(m)) {
+    debugLog(`Skip forum service message chat=${m.chat.id} thread=${m.message_thread_id ?? "none"}`);
+    return;
+  }
   if (m.media_group_id) {
     const akey = `${m.chat.id}:${m.message_thread_id ?? 0}:${m.media_group_id}`;
     const album = pendingAlbums.get(akey);
