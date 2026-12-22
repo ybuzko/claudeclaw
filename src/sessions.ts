@@ -13,6 +13,8 @@ export interface GlobalSession {
   turnCount: number;
   compactWarned: boolean;
   messageCount?: number;
+  /** Context window of the main model, as reported by the last finished run. */
+  contextWindow?: number;
 }
 
 export { hasValidSessionId } from "./sessionValidate";
@@ -105,6 +107,14 @@ export async function incrementMessageCount(agentName?: string): Promise<void> {
   const existing = await loadSession(agentName);
   if (!existing) return;
   existing.messageCount = (existing.messageCount ?? 0) + 1;
+  await saveSession(existing, agentName);
+}
+
+/** Save the main model's context window, unless the session was replaced since the run began. */
+export async function setContextWindow(sessionId: string, contextWindow: number, agentName?: string): Promise<void> {
+  const existing = await loadSession(agentName);
+  if (existing?.sessionId !== sessionId) return;
+  existing.contextWindow = contextWindow;
   await saveSession(existing, agentName);
 }
 

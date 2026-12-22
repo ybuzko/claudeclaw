@@ -1,4 +1,5 @@
 import { ensureProjectClaudeMd, run, runUserMessage, compactCurrentSession, compactCurrentThreadSession, agentDirKey } from "../runner";
+import { formatContextReport } from "../contextWindow";
 import { wrapUntrusted } from "../prompt-safety";
 import { isAllowed, isDiscordAuthorized } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
@@ -1224,24 +1225,12 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         const input = lastUsage.input_tokens ?? 0;
         const cacheCreation = lastUsage.cache_creation_input_tokens ?? 0;
         const cacheRead = lastUsage.cache_read_input_tokens ?? 0;
-        const totalContext = input + cacheCreation + cacheRead;
-        const maxContext = 200000;
-        const pct = ((totalContext / maxContext) * 100).toFixed(1);
-        const filled = Math.round((Math.min(totalContext / maxContext, 1)) * 20);
-        const bar = "█".repeat(filled) + "░".repeat(20 - filled);
-        const msg = [
-          `📐 **Context Window**`,
-          `${bar} ${pct}%`,
-          ``,
-          `Total: \`${totalContext.toLocaleString()}\` / \`${maxContext.toLocaleString()}\` tokens`,
-          `├ Input: \`${input.toLocaleString()}\``,
-          `├ Cache creation: \`${cacheCreation.toLocaleString()}\``,
-          `├ Cache read: \`${cacheRead.toLocaleString()}\``,
-          `└ Output (cumulative): \`${totalOutput.toLocaleString()}\``,
-          ``,
-          `Turns: ${(session as any).turnCount ?? 0}`,
-        ];
-        await respondToInteraction(interaction, { content: msg.join("\n") });
+        const msg = formatContextReport({
+          input, cacheCreation, cacheRead, totalOutput,
+          turnCount: session.turnCount ?? 0,
+          contextWindow: session.contextWindow,
+        });
+        await respondToInteraction(interaction, { content: msg });
       } catch (err) {
         await respondToInteraction(interaction, {
           content: `Failed to read context: ${err instanceof Error ? err.message : err}`,
