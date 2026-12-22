@@ -1,18 +1,27 @@
-import { readdir, readFile, stat } from "node:fs/promises";
-import { join, basename } from "node:path";
-import { existsSync } from "node:fs";
+/**
+ * Legacy session list / history for the web UI's session browser (`/api/sessions`).
+ * Kept for compatibility; it is a thin projection of the Chats services, so it shares their
+ * guarantees: bounded transcript reads for the list, cleaned previews, no client-named paths.
+ */
+import { readdir } from "node:fs/promises";
 import { getAgentsDir } from "../../config";
-import { findSessionJsonlPath, getClaudeProjectDir } from "../../sessionFiles";
+import { readChatPage } from "./chatTranscript";
+import { resolveTranscriptPath } from "./liveTranscript";
+import { buildTopicRows, firstUserMessageOf, type TopicListOptions, type TopicRow } from "./topics";
 
 export interface SessionInfo {
   id: string;
+  /** "global", an agent name, or the chat's title for Telegram / paperclip / named Discord sessions. */
   agent: string;
-  channel: "web" | "discord" | "agent" | "unknown";
+  channel: "web" | "discord" | "agent" | "telegram" | "paperclip" | "thread" | "unknown";
   lastUsedAt: string;
   createdAt: string;
   turnCount: number;
   firstMessage: string;
   lastMessage: string;
+  /** Topic key of the session in the Chats view (`/api/topics`). */
+  key: string;
+  title: string;
 }
 
 export interface ChatMessage {
@@ -23,162 +32,66 @@ export interface ChatMessage {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DISCORD_SNOWFLAKE_RE = /^\d{17,19}$/;
+const PREVIEW_CHARS = 100;
 
-function extractUserText(line: string): string {
-  if (!line.trim()) return "";
-  try {
-    const entry = JSON.parse(line);
-    if (entry.type !== "user") return "";
-    const msg = entry.message;
-    let raw = "";
-    if (typeof msg?.content === "string") {
-      raw = msg.content;
-    } else if (Array.isArray(msg?.content)) {
-      raw = msg.content
-        .filter((c: any) => c.type === "text")
-        .map((c: any) => c.text as string)
-        .join("\n");
-    }
-    // Strip ClaudeClaw-injected prefix blocks, keep the user's actual text in full.
-    raw = raw
-      .replace(/^\[[\d-]+ [\d:]+ UTC[^\]]*\]\n/m, "")
-      .replace(/^\[(?:WhatsApp|Slack|Discord)[^\]]*\]\n/m, "")
-      .replace(/^## Slack Directives[\s\S]*?(?=\n[A-Z\[]|\n$)/m, "")
-      .trim();
-    return raw;
-  } catch {
-    return "";
+function labelsOf(row: TopicRow): Pick<SessionInfo, "agent" | "channel"> {
+  const { kind, key, title, named } = row.summary;
+  switch (kind) {
+    case "web":
+      return { agent: "global", channel: "web" };
+    case "agent":
+      return { agent: key.slice("agent:".length), channel: "agent" };
+    case "discord":
+      return { agent: named ? title : "global", channel: "discord" };
+    case "telegram-topic":
+    case "telegram-chat":
+    case "telegram-dm":
+      return { agent: title, channel: "telegram" };
+    case "paperclip":
+      return { agent: title, channel: "paperclip" };
+    default:
+      return key.startsWith("session:") ? { agent: "unknown", channel: "unknown" } : { agent: title, channel: "thread" };
   }
 }
 
-// Single file read to get both the first and last user message (for sidebar preview).
-async function peekMessages(sessionId: string): Promise<{ first: string; last: string }> {
-  if (!UUID_RE.test(sessionId)) return { first: "", last: "" };
-  const filePath = findSessionJsonlPath(sessionId);
-  if (!filePath) return { first: "", last: "" };
-  let first = "";
-  let last = "";
-  try {
-    const content = await readFile(filePath, "utf-8");
-    for (const line of content.split("\n")) {
-      const text = extractUserText(line);
-      if (text) {
-        if (!first) first = text.substring(0, 100);
-        last = text.substring(0, 100);
-      }
-    }
-  } catch {}
-  return { first, last };
+function iso(ms: number | undefined): string {
+  return ms !== undefined && Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : "";
 }
 
-export async function listSessions(): Promise<SessionInfo[]> {
-  const cwd = process.cwd();
-  const sessionFile = join(cwd, ".claude", "claudeclaw", "session.json");
-  const sessionsFile = join(cwd, ".claude", "claudeclaw", "sessions.json");
-
-  const sessions: SessionInfo[] = [];
-  const knownIds = new Set<string>();
-
-  // Global web session
-  try {
-    if (existsSync(sessionFile)) {
-      const data = JSON.parse(await readFile(sessionFile, "utf-8"));
-      if (UUID_RE.test(data.sessionId)) {
-        const { first, last } = await peekMessages(data.sessionId);
-        sessions.push({
-          id: data.sessionId,
-          agent: "global",
-          channel: "web",
-          lastUsedAt: data.lastUsedAt || data.createdAt,
-          createdAt: data.createdAt,
-          turnCount: data.turnCount ?? 0,
-          firstMessage: first,
-          lastMessage: last,
-        });
-        knownIds.add(data.sessionId);
-      }
-    }
-  } catch {}
-
-  // Per-agent sessions — agents/<name>/session.json
-  try {
-    const agentsDir = getAgentsDir();
-    const entries = await readdir(agentsDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const agentSessionFile = join(agentsDir, entry.name, "session.json");
-      if (!existsSync(agentSessionFile)) continue;
-      try {
-        const data = JSON.parse(await readFile(agentSessionFile, "utf-8"));
-        if (!UUID_RE.test(data.sessionId) || knownIds.has(data.sessionId)) continue;
-        const { first, last } = await peekMessages(data.sessionId);
-        sessions.push({
-          id: data.sessionId,
-          agent: entry.name,
-          channel: "agent",
-          lastUsedAt: data.lastUsedAt || data.createdAt,
-          createdAt: data.createdAt,
-          turnCount: data.turnCount ?? 0,
-          firstMessage: first,
-          lastMessage: last,
-        });
-        knownIds.add(data.sessionId);
-      } catch {}
-    }
-  } catch {}
-
-  // Thread sessions (Discord snowflakes; skip unrecognised thread ID formats)
-  try {
-    if (existsSync(sessionsFile)) {
-      const data = JSON.parse(await readFile(sessionsFile, "utf-8"));
-      for (const [threadId, thread] of Object.entries(data.threads ?? {})) {
-        const t = thread as any;
-        if (!UUID_RE.test(t.sessionId) || knownIds.has(t.sessionId)) continue;
-        if (!DISCORD_SNOWFLAKE_RE.test(threadId)) continue;
-        const { first, last } = await peekMessages(t.sessionId);
-        sessions.push({
-          id: t.sessionId,
-          agent: "global",
-          channel: "discord",
-          lastUsedAt: t.lastUsedAt || t.createdAt,
-          createdAt: t.createdAt,
-          turnCount: t.turnCount ?? 0,
-          firstMessage: first,
-          lastMessage: last,
-        });
-        knownIds.add(t.sessionId);
-      }
-    }
-  } catch {}
-
-  // Orphan JSONL sessions not tracked by any session file (up to 20 most recent)
-  try {
-    const projectDir = getClaudeProjectDir();
-    const files = (await readdir(projectDir)).filter(f => f.endsWith(".jsonl"));
-    const candidates = files
-      .map(f => basename(f, ".jsonl"))
-      .filter(id => UUID_RE.test(id) && !knownIds.has(id))
-      .slice(-20);
-    for (const id of candidates) {
-      try {
-        const fileStat = await stat(join(projectDir, `${id}.jsonl`));
-        const { first, last } = await peekMessages(id);
-        sessions.push({
-          id,
-          agent: "unknown",
-          channel: "unknown",
-          lastUsedAt: fileStat.mtime.toISOString(),
-          createdAt: fileStat.birthtime.toISOString(),
-          turnCount: 0,
-          firstMessage: first,
-          lastMessage: last,
-        });
-      } catch {}
-    }
-  } catch {}
-
-  sessions.sort((a, b) => new Date(b.lastUsedAt).getTime() - new Date(a.lastUsedAt).getTime());
+/** One row per distinct session id, most recently used first. */
+export async function listSessions(opts: TopicListOptions = {}): Promise<SessionInfo[]> {
+  const rows = await buildTopicRows(opts);
+  // Same precedence as before: the global session, then agents, then threads, then untracked transcripts.
+  const rank = (row: TopicRow): number =>
+    row.summary.kind === "web" ? 0 : row.summary.kind === "agent" ? 1 : row.summary.key.startsWith("session:") ? 3 : 2;
+  const ordered = [...rows].sort((a, b) => rank(a) - rank(b));
+  const seen = new Set<string>();
+  const picked: TopicRow[] = [];
+  for (const row of ordered) {
+    const id = row.summary.sessionId;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    picked.push(row);
+  }
+  const sessions = await Promise.all(
+    picked.map(async (row): Promise<SessionInfo> => {
+      const orphan = row.summary.key.startsWith("session:");
+      const lastUsed = orphan ? row.tail?.mtimeMs : (row.lastUsedAt ?? row.createdAt);
+      const created = orphan ? row.tail?.birthtimeMs : row.createdAt;
+      return {
+        id: row.summary.sessionId!,
+        ...labelsOf(row),
+        lastUsedAt: iso(lastUsed),
+        createdAt: iso(created),
+        turnCount: row.summary.turnCount,
+        firstMessage: (await firstUserMessageOf(row).catch(() => "")).slice(0, PREVIEW_CHARS),
+        lastMessage: (row.tail?.lastUser ?? "").slice(0, PREVIEW_CHARS),
+        key: row.summary.key,
+        title: row.summary.title,
+      };
+    }),
+  );
+  sessions.sort((a, b) => (Date.parse(b.lastUsedAt) || 0) - (Date.parse(a.lastUsedAt) || 0));
   return sessions;
 }
 
@@ -187,43 +100,37 @@ export interface MessagesResult {
   total: number;
 }
 
+/**
+ * Legacy offset paging (`offset` from the start, or -1 for the last `limit`), which needs
+ * the total and therefore walks the whole transcript — in blocks, skipping noise lines
+ * unparsed, never holding the file in memory. New clients page with /api/topics/messages.
+ */
 export async function readSessionMessages(
   sessionId: string,
   limit = 10,
   offset = 0,
 ): Promise<MessagesResult> {
-  // Validate UUID shape before constructing file path (prevent path traversal).
+  // Validate UUID shape before resolving a path (prevent path traversal).
   if (!UUID_RE.test(sessionId)) return { messages: [], total: 0 };
-
-  const filePath = findSessionJsonlPath(sessionId);
+  const filePath = resolveTranscriptPath(sessionId, process.cwd());
   if (!filePath) return { messages: [], total: 0 };
 
-  const content = await readFile(filePath, "utf-8");
+  const page = await readChatPage(filePath, {
+    limit: Number.MAX_SAFE_INTEGER,
+    budgetBytes: Number.MAX_SAFE_INTEGER,
+  });
+  if (page.status !== "ok") return { messages: [], total: 0 };
   const all: ChatMessage[] = [];
-
-  for (const line of content.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const entry = JSON.parse(line);
-      if (entry.type === "user") {
-        const text = extractUserText(line);
-        if (text) {
-          all.push({ role: "user", text, timestamp: entry.timestamp ?? "", uuid: entry.uuid });
-        }
-      } else if (entry.type === "assistant") {
-        const parts = (entry.message?.content ?? [])
-          .filter((c: any) => c.type === "text" && c.text)
-          .map((c: any) => c.text as string);
-        if (parts.length > 0) {
-          all.push({
-            role: "assistant",
-            text: parts.join("\n"),
-            timestamp: entry.timestamp ?? "",
-            uuid: entry.uuid,
-          });
-        }
-      }
-    } catch {}
+  for (const msg of page.messages) {
+    if (msg.role === "system") continue;
+    const text = msg.text || (msg.attachments ?? []).map((a) => `[${a}]`).join(" ");
+    if (!text) continue;
+    all.push({
+      role: msg.role === "bot" ? "assistant" : "user",
+      text: msg.role === "injected" && msg.label ? `[${msg.label}] ${text}` : text,
+      timestamp: msg.ts > 0 ? new Date(msg.ts).toISOString() : "",
+      uuid: msg.id.slice(0, msg.id.lastIndexOf(":")),
+    });
   }
 
   const total = all.length;

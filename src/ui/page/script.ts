@@ -1090,179 +1090,55 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       } catch (_) { return []; }
     })();
 
+    var activeTab = null;
+
     function setActiveTab(tab) {
-      const allBtns = [tabDashboardBtn, tabChatBtn, tabUsageBtn, tabLiveBtn];
-      const allPanels = [dashboardPanel, chatPanel, usagePanel, $("live-panel")];
+      if (tab !== "dashboard" && tab !== "chat" && tab !== "usage") tab = "live";
+      activeTab = tab;
+      var tabs = [
+        ["live", tabLiveBtn, $("live-panel")],
+        ["chat", tabChatBtn, chatPanel],
+        ["usage", tabUsageBtn, usagePanel],
+        ["dashboard", tabDashboardBtn, dashboardPanel],
+      ];
+      tabs.forEach(function(t) {
+        var on = t[0] === tab;
+        if (t[1]) {
+          t[1].classList.toggle("tab-btn-active", on);
+          t[1].setAttribute("aria-selected", on ? "true" : "false");
+        }
+        if (t[2]) t[2].hidden = !on;
+      });
       liveSetShown(tab === "live");
-      allBtns.forEach(b => { if (b) { b.classList.remove("tab-btn-active"); b.setAttribute("aria-selected", "false"); } });
-      allPanels.forEach(p => { if (p) p.hidden = true; });
-
-      if (tab === "dashboard") {
-        tabDashboardBtn && tabDashboardBtn.classList.add("tab-btn-active");
-        tabDashboardBtn && tabDashboardBtn.setAttribute("aria-selected", "true");
-        if (dashboardPanel) dashboardPanel.hidden = false;
-      } else if (tab === "usage") {
-        tabUsageBtn && tabUsageBtn.classList.add("tab-btn-active");
-        tabUsageBtn && tabUsageBtn.setAttribute("aria-selected", "true");
-        if (usagePanel) usagePanel.hidden = false;
-        fetchUsage();
-      } else if (tab === "live") {
-        tabLiveBtn && tabLiveBtn.classList.add("tab-btn-active");
-        tabLiveBtn && tabLiveBtn.setAttribute("aria-selected", "true");
-        const livePanelEl = $("live-panel");
-        if (livePanelEl) livePanelEl.hidden = false;
-      } else {
-        tabChatBtn && tabChatBtn.classList.add("tab-btn-active");
-        tabChatBtn && tabChatBtn.setAttribute("aria-selected", "true");
-        if (chatPanel) chatPanel.hidden = false;
-        if (chatInput) chatInput.focus();
-      }
+      tcSetShown(tab === "chat");
+      if (tab === "usage") fetchUsage();
     }
 
-    if (tabDashboardBtn) tabDashboardBtn.addEventListener("click", () => setActiveTab("dashboard"));
-    if (tabChatBtn) tabChatBtn.addEventListener("click", function() { setActiveTab("chat"); loadSessions(); });
-    if (tabUsageBtn) tabUsageBtn.addEventListener("click", function() { setActiveTab("usage"); });
-
-    // --- Session browser ---
-
-    var activeBrowseSessionId = null;
-    var browseOffset = 0;
-    var browseTotalCount = 0;
-    var BROWSE_PAGE = 10;
-
-    function escapeHtml(text) {
-      var d = document.createElement("div");
-      d.textContent = text;
-      return d.innerHTML;
+    // The hash names the tab (and the view inside Live / Chat), so the phone's back button
+    // and a reload both land where the reader was. No hash means Live, the landing view.
+    function appTabFromHash() {
+      var h = location.hash || "";
+      if (h === "#dashboard") return "dashboard";
+      if (h === "#usage") return "usage";
+      if (h === "#chat" || h.indexOf("#chat/") === 0) return "chat";
+      return "live";
     }
 
-    function formatSessionTime(isoStr) {
-      if (!isoStr) return "";
-      try {
-        var d = new Date(isoStr);
-        var now = new Date();
-        if (d.toDateString() === now.toDateString()) {
-          return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-        }
-        return d.toLocaleDateString([], { month: "short", day: "numeric" });
-      } catch { return ""; }
+    function appRoute() {
+      var tab = appTabFromHash();
+      if (tab !== activeTab) setActiveTab(tab);
+      else if (tab === "live") liveApplyRoute();
+      else if (tab === "chat") tcApplyRoute();
     }
 
-    async function loadSessions() {
-      var listEl = document.getElementById("session-list");
-      if (!listEl) return;
-      try {
-        var res = await fetch("/api/sessions");
-        var sessions = await res.json();
-        if (!Array.isArray(sessions) || sessions.length === 0) {
-          listEl.innerHTML = '<div class="session-loading">No sessions yet</div>';
-          return;
-        }
-        listEl.innerHTML = "";
-        sessions.forEach(function(s) {
-          var item = document.createElement("div");
-          item.className = "session-item" + (s.id === activeBrowseSessionId ? " active" : "");
-          var preview = escapeHtml(s.lastMessage || s.firstMessage || "(empty)");
-          var channel = s.channel && s.channel !== "web" ? s.channel : "";
-          item.innerHTML =
-            '<div class="session-item-header">'
-            + '<span class="session-agent">' + escapeHtml(s.agent || "global") + "</span>"
-            + (channel ? '<span class="session-channel">' + escapeHtml(channel) + "</span>" : "")
-            + "</div>"
-            + '<div class="session-preview">' + preview + "</div>"
-            + '<div class="session-time">' + formatSessionTime(s.lastUsedAt) + " · " + (s.turnCount || 0) + " turns</div>";
-          item.addEventListener("click", function() { browseSession(s.id); });
-          listEl.appendChild(item);
-        });
-      } catch (e) {
-        listEl.innerHTML = '<div class="session-loading">Failed to load</div>';
-      }
+    function appGo(hash) {
+      if (location.hash !== hash) location.hash = hash;
+      else appRoute();
     }
 
-    async function browseSession(sessionId) {
-      activeBrowseSessionId = sessionId;
-      browseOffset = 0;
-      browseTotalCount = 0;
-
-      // Update sidebar highlight
-      document.querySelectorAll(".session-item").forEach(function(el) {
-        el.classList.toggle("active", el.dataset && el.dataset.sid === sessionId);
-      });
-      // Re-render sidebar to apply active class correctly
-      loadSessions();
-
-      // Show history banner
-      var banner = document.getElementById("chat-history-banner");
-      if (banner) banner.hidden = false;
-
-      // Load messages
-      chatHistory = [];
-      renderChatHistory();
-      await loadBrowseMessages(sessionId, false);
-    }
-
-    async function loadBrowseMessages(sessionId, loadMore) {
-      var loadMoreContainer = document.getElementById("load-more-container");
-      var loadMoreBtn = document.getElementById("load-more-btn");
-      if (!loadMore) {
-        try {
-          // Single fetch: last N messages + total count in one response.
-          var res = await fetch("/api/sessions/" + sessionId + "/messages?limit=" + BROWSE_PAGE + "&offset=-1");
-          var data = await res.json();
-          var msgs = data.messages;
-          if (!Array.isArray(msgs)) return;
-          browseTotalCount = typeof data.total === "number" ? data.total : msgs.length;
-          browseOffset = Math.max(0, browseTotalCount - BROWSE_PAGE);
-          chatHistory = msgs.map(function(m) { return { role: m.role, text: m.text }; });
-          renderChatHistory();
-          if (loadMoreContainer) loadMoreContainer.hidden = browseOffset <= 0;
-          if (loadMoreBtn && browseOffset > 0) loadMoreBtn.textContent = "Load older (" + browseOffset + " more)";
-        } catch (e) {}
-      } else {
-        var newOffset = Math.max(0, browseOffset - BROWSE_PAGE);
-        var limit = browseOffset - newOffset;
-        if (limit <= 0) return;
-        try {
-          var res2 = await fetch("/api/sessions/" + sessionId + "/messages?limit=" + limit + "&offset=" + newOffset);
-          var data2 = await res2.json();
-          var older = data2.messages;
-          if (!Array.isArray(older)) return;
-          var chatMsgsEl = document.getElementById("chat-messages");
-          var scrollHeightBefore = chatMsgsEl ? chatMsgsEl.scrollHeight : 0;
-          chatHistory = older.map(function(m) { return { role: m.role, text: m.text }; }).concat(chatHistory);
-          browseOffset = newOffset;
-          renderChatHistory();
-          if (chatMsgsEl) chatMsgsEl.scrollTop = chatMsgsEl.scrollHeight - scrollHeightBefore;
-          if (loadMoreContainer) loadMoreContainer.hidden = browseOffset <= 0;
-          if (loadMoreBtn && browseOffset > 0) loadMoreBtn.textContent = "Load older (" + browseOffset + " more)";
-        } catch (e) {}
-      }
-    }
-
-    var newSessionBtn = document.getElementById("new-session-btn");
-    if (newSessionBtn) {
-      newSessionBtn.addEventListener("click", function() {
-        activeBrowseSessionId = null;
-        chatHistory = [];
-        renderChatHistory();
-        var banner = document.getElementById("chat-history-banner");
-        if (banner) banner.hidden = true;
-        var loadMoreContainer = document.getElementById("load-more-container");
-        if (loadMoreContainer) loadMoreContainer.hidden = true;
-        document.querySelectorAll(".session-item").forEach(function(el) { el.classList.remove("active"); });
-        if (chatInput) chatInput.focus();
-      });
-    }
-
-    var loadMoreBtn = document.getElementById("load-more-btn");
-    if (loadMoreBtn) {
-      loadMoreBtn.addEventListener("click", function() {
-        if (activeBrowseSessionId) loadBrowseMessages(activeBrowseSessionId, true);
-      });
-    }
-
-    // Load sessions on initial render
-    loadSessions();
+    if (tabDashboardBtn) tabDashboardBtn.addEventListener("click", function() { appGo("#dashboard"); });
+    if (tabChatBtn) tabChatBtn.addEventListener("click", function() { tcInAppNav = false; appGo("#chat"); });
+    if (tabUsageBtn) tabUsageBtn.addEventListener("click", function() { appGo("#usage"); });
 
     renderChatHistory();
 
@@ -1647,6 +1523,947 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     fetchUsage();
     setInterval(fetchUsage, 60_000);
 
+    // ── Chats (topic list + read-only topic history) ──
+    // Everything the server returns here comes out of transcripts, i.e. it is untrusted:
+    // it reaches the DOM only through createElement + textContent (liveEl), never through
+    // HTML strings, and only ever lands in a URL after encodeURIComponent, behind "#".
+    var TC_LIST_MS = 10000;
+    var TC_POLL_MS = 7000;
+    var TC_PAGE = 30;
+    // Empty pages in a row that "load older" follows on its own before it hands control back.
+    var TC_AUTO_PAGES = 6;
+    var TC_FENCE = String.fromCharCode(96, 96, 96);
+
+    var tcListView = $("chat-list-view");
+    var tcListEl = $("chat-list");
+    var tcListError = $("chat-list-error");
+    var tcTopicView = $("chat-topic-view");
+    var tcWebView = $("chat-web-view");
+    var tcTitleEl = $("chat-topic-title");
+    var tcSubtitleEl = $("chat-topic-subtitle");
+    var tcRunEl = $("chat-topic-run");
+    var tcJobsEl = $("chat-topic-jobs");
+    var tcJobsSum = $("chat-topic-jobs-sum");
+    var tcJobsList = $("chat-topic-jobs-list");
+    var tcOlderEl = $("chat-topic-older");
+    var tcMsgsEl = $("chat-topic-messages");
+    var tcStatusEl = $("chat-topic-status");
+    var tcNewBtn = $("chat-topic-new");
+
+    var tcShown = false;
+    var tcCurrent = null;
+    var tcInAppNav = false;
+    var tcList = { data: null, skew: 0, sig: null, busy: false, timer: null, fails: 0, nodes: new Map(), times: [], showOlder: false, scrollY: 0 };
+    var tcView = null;
+
+    function tcNow() {
+      return Date.now() + tcList.skew;
+    }
+
+    function tcHref(key) {
+      return key === "web" ? "#chat/web" : "#chat/" + encodeURIComponent(key);
+    }
+
+    function tcParseHash() {
+      var h = location.hash || "";
+      if (h.indexOf("#chat/") !== 0) return { view: "list", key: null };
+      var rest = h.slice(6);
+      if (rest === "web") return { view: "web", key: null };
+      if (rest === "web/history") return { view: "topic", key: "web" };
+      var key = null;
+      try { key = decodeURIComponent(rest); } catch (_) { key = null; }
+      if (!key) return { view: "list", key: null };
+      return { view: "topic", key: key };
+    }
+
+    // Called by setActiveTab for every tab change.
+    function tcSetShown(on) {
+      tcShown = !!on;
+      document.body.classList.toggle("chat-active", tcShown);
+      if (tcShown) {
+        tcApplyRoute();
+        return;
+      }
+      tcPauseView();
+      tcCurrent = null;
+      clearTimeout(tcList.timer);
+      tcList.timer = null;
+      document.body.classList.remove("chat-detail");
+    }
+
+    function tcApplyRoute() {
+      if (!tcShown) return;
+      var r = tcParseHash();
+      var prev = tcCurrent;
+      if (prev === "list" && r.view !== "list") tcList.scrollY = window.scrollY;
+      tcCurrent = r.view;
+      if (tcListView) tcListView.hidden = r.view !== "list";
+      if (tcTopicView) tcTopicView.hidden = r.view !== "topic";
+      if (tcWebView) tcWebView.hidden = r.view !== "web";
+      document.body.classList.toggle("chat-detail", r.view !== "list");
+      if (r.view === "topic") {
+        clearTimeout(tcList.timer);
+        tcList.timer = null;
+        // hashchange and popstate both report one navigation: the second call is a no-op.
+        if (tcView && tcView.key === r.key && prev === "topic") return;
+        if (tcView && tcView.key === r.key && tcView.loaded && !tcView.gone) tcResumeView();
+        else tcOpenView(r.key);
+        return;
+      }
+      tcCloseView();
+      if (r.view === "web") {
+        clearTimeout(tcList.timer);
+        tcList.timer = null;
+        if (prev === "web") return;
+        window.scrollTo(0, 0);
+        renderChatHistory();
+        // A phone would pop its keyboard over the history; only a mouse user gets the focus.
+        if (chatInput && window.matchMedia && window.matchMedia("(pointer: fine)").matches) chatInput.focus();
+        return;
+      }
+      if (prev && prev !== "list") window.scrollTo(0, tcList.scrollY || 0);
+      if (!tcList.busy) tcScheduleList(0);
+    }
+
+    // ── Chats: list ──
+
+    function tcScheduleList(delay) {
+      clearTimeout(tcList.timer);
+      tcList.timer = null;
+      if (!tcShown || tcCurrent !== "list" || !liveVisible()) return;
+      tcList.timer = setTimeout(tcFetchList, delay);
+    }
+
+    function tcFetchList() {
+      tcList.timer = null;
+      if (!tcShown || tcCurrent !== "list" || !liveVisible() || tcList.busy) return;
+      tcList.busy = true;
+      fetch("/api/topics")
+        .then(function(res) {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.json();
+        })
+        .then(function(data) {
+          if (!data || data.ok !== true) throw new Error(data && data.error ? String(data.error) : "unexpected response");
+          tcList.fails = 0;
+          var now = liveNum(data.now);
+          tcList.skew = now === null ? 0 : now - Date.now();
+          tcList.data = data;
+          tcSetListError("");
+          tcRenderList();
+        })
+        .catch(function(err) {
+          tcList.fails += 1;
+          tcSetListError("Could not refresh (" + liveErrText(err) + "). Retrying…");
+          if (!tcList.data && tcListEl) {
+            tcListEl.textContent = "";
+            tcList.nodes = new Map();
+            tcList.sig = null;
+            tcListEl.appendChild(liveEl("div", "live-empty", "Not loaded yet"));
+          }
+        })
+        .then(function() {
+          tcList.busy = false;
+          tcScheduleList(tcList.fails ? Math.min(TC_LIST_MS * Math.pow(2, tcList.fails), 60000) : TC_LIST_MS);
+        });
+    }
+
+    function tcSetListError(msg) {
+      if (!tcListError) return;
+      tcListError.textContent = msg;
+      tcListError.hidden = !msg;
+    }
+
+    function tcTopics() {
+      var data = tcList.data;
+      var list = data && Array.isArray(data.topics) ? data.topics : [];
+      return list.filter(function(t) { return t && typeof t === "object" && typeof t.key === "string" && t.key; });
+    }
+
+    function tcFindTopic(key) {
+      var list = tcTopics();
+      for (var i = 0; i < list.length; i++) if (list[i].key === key) return list[i];
+      return null;
+    }
+
+    function tcRowModel(t) {
+      var pv = t.preview && typeof t.preview === "object" ? t.preview : null;
+      var runs = liveArr(t.runs).length;
+      var jobs = t.longjobs && typeof t.longjobs === "object" ? liveArr(t.longjobs.running).length : 0;
+      var badge = runs ? "running" : jobs ? "longjob" : t.busy === true ? "running" : "";
+      return {
+        key: t.key,
+        title: liveStr(t.title) || t.key,
+        subtitle: liveStr(t.subtitle),
+        at: liveNum(t.lastActiveAt) || 0,
+        role: pv ? liveStr(pv.role) : "",
+        text: pv ? liveStr(pv.text).slice(0, 240) : "",
+        badge: badge,
+        synthetic: t.synthetic === true,
+      };
+    }
+
+    function tcListPlan() {
+      var telegram = [];
+      var other = [];
+      var orphans = [];
+      var web = null;
+      tcTopics().forEach(function(t) {
+        var kind = liveStr(t.kind);
+        if (t.key === "web") web = t;
+        else if (kind.indexOf("telegram-") === 0) telegram.push(t);
+        else if (t.key.indexOf("session:") === 0) orphans.push(t);
+        else other.push(t);
+      });
+      var real = telegram.length + other.length + orphans.length + (web ? 1 : 0);
+      // The interactive web chat stays reachable even before a global session exists.
+      if (!web) web = { key: "web", kind: "web", title: "Web chat", subtitle: "Global session", synthetic: true };
+      var plan = [];
+      if (telegram.length) {
+        plan.push({ id: "title:telegram", type: "title", text: "Telegram" });
+        telegram.forEach(function(t) { plan.push({ id: "row:" + t.key, type: "row", model: tcRowModel(t) }); });
+      }
+      plan.push({ id: "title:other", type: "title", text: telegram.length ? "Other sessions" : "Sessions" });
+      plan.push({ id: "row:web", type: "row", model: tcRowModel(web) });
+      other.forEach(function(t) { plan.push({ id: "row:" + t.key, type: "row", model: tcRowModel(t) }); });
+      if (orphans.length) {
+        plan.push({ id: "toggle", type: "toggle", count: orphans.length, open: tcList.showOlder });
+        if (tcList.showOlder) orphans.forEach(function(t) { plan.push({ id: "row:" + t.key, type: "row", model: tcRowModel(t) }); });
+      }
+      if (!real) plan.push({ id: "empty", type: "empty", text: "No conversations yet. They show up here once the bot has talked to someone." });
+      return plan;
+    }
+
+    function tcFmtAgo(at) {
+      if (!at) return "";
+      var s = Math.floor((tcNow() - at) / 1000);
+      if (s < 60) return "now";
+      var m = Math.floor(s / 60);
+      if (m < 60) return m + "m";
+      var h = Math.floor(m / 60);
+      if (h < 24) return h + "h";
+      var d = Math.floor(h / 24);
+      if (d < 7) return d + "d";
+      var date = new Date(at);
+      var opts = { month: "short", day: "numeric" };
+      if (date.getFullYear() !== new Date().getFullYear()) opts.year = "numeric";
+      return date.toLocaleDateString([], opts);
+    }
+
+    function tcRoleTag(role) {
+      if (role === "user") return "You:";
+      if (role === "bot") return "Bot:";
+      if (role === "injected") return "⚙ wake:";
+      return "";
+    }
+
+    function tcRow(model) {
+      var a = liveEl("a", "tc-row");
+      a.href = tcHref(model.key);
+      var top = liveEl("div", "tc-row-top");
+      top.appendChild(liveEl("span", "tc-row-title", model.title));
+      var time = liveEl("span", "tc-row-time", tcFmtAgo(model.at));
+      top.appendChild(time);
+      a.appendChild(top);
+      var pv = liveEl("div", "tc-row-preview");
+      if (model.text) {
+        var tag = tcRoleTag(model.role);
+        if (tag) pv.appendChild(liveEl("span", "tc-row-who tc-row-who-" + (model.role === "user" || model.role === "bot" || model.role === "injected" ? model.role : "system"), tag + " "));
+        pv.appendChild(document.createTextNode(model.text.replace(/\s+/g, " ")));
+      } else {
+        pv.classList.add("tc-row-preview-none");
+        pv.textContent = model.synthetic ? "Send a message to the daemon" : "No messages yet";
+      }
+      a.appendChild(pv);
+      var meta = liveEl("div", "tc-row-meta");
+      meta.appendChild(liveEl("span", "tc-row-sub", model.subtitle));
+      if (model.badge) {
+        var badge = liveEl("span", "tc-busy");
+        badge.appendChild(liveEl("span", "tc-dot"));
+        badge.appendChild(document.createTextNode(model.badge));
+        meta.appendChild(badge);
+      }
+      a.appendChild(meta);
+      return { el: a, time: time, at: model.at };
+    }
+
+    function tcPlanNode(item) {
+      if (item.type === "row") return tcRow(item.model);
+      if (item.type === "title") return { el: liveEl("h2", "live-section-title tc-group-title", item.text) };
+      if (item.type === "empty") return { el: liveEl("div", "live-empty", item.text) };
+      var btn = liveEl("button", "tc-toggle", item.open ? "Hide older sessions" : "Show " + item.count + " older session" + (item.count === 1 ? "" : "s"));
+      btn.type = "button";
+      btn.setAttribute("aria-expanded", item.open ? "true" : "false");
+      btn.addEventListener("click", function() {
+        tcList.showOlder = !tcList.showOlder;
+        tcRenderList();
+      });
+      return { el: btn };
+    }
+
+    // Keyed update: a row whose data did not change keeps its element (and its focus), and the
+    // container is only touched where the order or content differs, so a refresh never flickers.
+    function tcRenderList() {
+      if (!tcListEl) return;
+      var plan = tcListPlan();
+      var sig = JSON.stringify(plan);
+      if (sig !== tcList.sig) {
+        tcList.sig = sig;
+        var next = new Map();
+        var times = [];
+        var ordered = [];
+        plan.forEach(function(item) {
+          var itemSig = JSON.stringify(item);
+          var node = tcList.nodes.get(item.id);
+          if (!node || node.sig !== itemSig) {
+            node = tcPlanNode(item);
+            node.sig = itemSig;
+          }
+          next.set(item.id, node);
+          ordered.push(node.el);
+          if (node.time) times.push(node);
+        });
+        var ref = tcListEl.firstChild;
+        ordered.forEach(function(el) {
+          if (el === ref) ref = ref.nextSibling;
+          else tcListEl.insertBefore(el, ref);
+        });
+        while (ref) {
+          var gone = ref;
+          ref = ref.nextSibling;
+          tcListEl.removeChild(gone);
+        }
+        tcList.nodes = next;
+        tcList.times = times;
+      }
+      tcList.times.forEach(function(node) {
+        var text = tcFmtAgo(node.at);
+        if (node.time.textContent !== text) node.time.textContent = text;
+      });
+    }
+
+    // ── Chats: one topic (read-only) ──
+
+    function tcOpenView(key) {
+      tcCloseView();
+      var v = {
+        key: key, session: null, older: null, seen: new Set(), count: 0,
+        loaded: false, gone: "", error: "", busy: false, timer: null, fails: 0,
+        olderBusy: false, olderError: "", auto: 0, stalled: false,
+        firstDay: null, firstSep: null, lastDay: null,
+        runSig: null, jobsSig: null, runTick: null, jobTicks: [], ticks: [], scrollY: 0,
+      };
+      tcView = v;
+      if (tcMsgsEl) tcMsgsEl.textContent = "";
+      if (tcJobsEl) { tcJobsEl.hidden = true; tcJobsEl.open = false; }
+      if (tcRunEl) tcRunEl.hidden = true;
+      var known = tcFindTopic(key);
+      if (tcTitleEl) tcTitleEl.textContent = known ? liveStr(known.title) || "Chat" : "Chat";
+      if (tcSubtitleEl) tcSubtitleEl.textContent = known ? liveStr(known.subtitle) : "";
+      tcShowNewBtn(false);
+      tcRenderOlder(v);
+      tcRenderStatus(v);
+      tcPoll(v);
+    }
+
+    function tcCloseView() {
+      var v = tcView;
+      if (!v) return;
+      clearTimeout(v.timer);
+      v.timer = null;
+      tcView = null;
+      tcShowNewBtn(false);
+    }
+
+    function tcPauseView() {
+      var v = tcView;
+      if (!v) return;
+      clearTimeout(v.timer);
+      v.timer = null;
+      v.scrollY = window.scrollY;
+      tcShowNewBtn(false);
+    }
+
+    // Coming back to the topic that is still loaded (browser back from a Live detail):
+    // keep what was read and where the reader was, then catch up.
+    function tcResumeView() {
+      var v = tcView;
+      if (!v) return;
+      window.scrollTo(0, v.scrollY || 0);
+      if (!v.busy) tcSchedulePoll(v, 0);
+    }
+
+    function tcSchedulePoll(v, delay) {
+      clearTimeout(v.timer);
+      v.timer = null;
+      if (v !== tcView || v.gone || !tcShown || !liveVisible()) return;
+      v.timer = setTimeout(function() { v.timer = null; tcPoll(v); }, delay);
+    }
+
+    function tcPageUrl(v, before) {
+      var url = "/api/topics/messages?key=" + encodeURIComponent(v.key) + "&limit=" + TC_PAGE;
+      if (before && v.session) url += "&before=" + encodeURIComponent(before) + "&session=" + encodeURIComponent(v.session);
+      return url;
+    }
+
+    // Resolves to the response body, or to null after marking the view as gone (404 / 400).
+    function tcFetchPage(v, before) {
+      var status = 0;
+      return fetch(tcPageUrl(v, before))
+        .then(function(res) {
+          status = res.status;
+          return res.json().catch(function() { return null; });
+        })
+        .then(function(body) {
+          if (v !== tcView) return null;
+          if (status === 404 || status === 400) {
+            v.gone = status === 404 ? "This chat no longer exists." : "This link does not point to a chat.";
+            return null;
+          }
+          if (status !== 200 || !body || body.ok !== true) {
+            throw new Error(body && typeof body.error === "string" ? body.error + " (HTTP " + status + ")" : "HTTP " + status);
+          }
+          return body;
+        });
+    }
+
+    function tcPoll(v) {
+      if (v !== tcView || v.busy || v.gone || !tcShown || !liveVisible()) return;
+      v.busy = true;
+      tcFetchPage(v, null)
+        .then(function(body) {
+          v.busy = false;
+          if (v !== tcView) return;
+          if (!body) {
+            tcRenderOlder(v);
+            tcRenderStatus(v);
+            return;
+          }
+          tcHandleNewest(v, body);
+        })
+        .catch(function(err) {
+          v.busy = false;
+          if (v !== tcView) return;
+          v.fails += 1;
+          var delay = Math.min(TC_POLL_MS * Math.pow(2, v.fails), 60000);
+          v.error = (v.loaded ? "Could not refresh: " : "Could not load this chat: ") + liveErrText(err) + ". Retrying in " + Math.round(delay / 1000) + "s…";
+          tcRenderStatus(v);
+          tcSchedulePoll(v, delay);
+        });
+    }
+
+    function tcMsgs(body) {
+      var list = Array.isArray(body.messages) ? body.messages : [];
+      return list.filter(function(m) { return m && typeof m === "object" && typeof m.id === "string" && m.id; });
+    }
+
+    function tcResetMessages(v, body) {
+      v.seen = new Set();
+      v.count = 0;
+      v.firstDay = null;
+      v.firstSep = null;
+      v.lastDay = null;
+      v.auto = 0;
+      v.stalled = false;
+      v.olderError = "";
+      v.session = typeof body.session === "string" ? body.session : null;
+      v.older = typeof body.older === "string" && body.older ? body.older : null;
+      if (tcMsgsEl) tcMsgsEl.textContent = "";
+    }
+
+    function tcHandleNewest(v, body) {
+      var first = !v.loaded;
+      var pin = first || liveNearBottom();
+      v.loaded = true;
+      v.fails = 0;
+      v.error = "";
+      tcApplyMeta(v, body);
+      var msgs = tcMsgs(body);
+      var session = typeof body.session === "string" ? body.session : null;
+      var replace = first || session !== v.session;
+      // None of the newest page is on screen: too much happened since the last poll to
+      // stitch it on, so start again from the newest page.
+      if (!replace && v.count && msgs.length && !msgs.some(function(m) { return v.seen.has(m.id); })) replace = true;
+      if (replace) {
+        tcResetMessages(v, body);
+        pin = true;
+      }
+      var added = tcAppend(v, msgs);
+      tcRenderOlder(v);
+      tcRenderStatus(v);
+      if (pin) tcScrollBottom();
+      else if (added) tcShowNewBtn(true);
+      if (replace && !v.count && v.older) tcLoadOlder(v, true);
+      tcSchedulePoll(v, TC_POLL_MS);
+    }
+
+    function tcLoadOlder(v, auto) {
+      if (v !== tcView || v.olderBusy || !v.older || v.gone) return;
+      if (!auto) v.auto = 0;
+      v.olderBusy = true;
+      v.olderError = "";
+      v.stalled = false;
+      tcRenderOlder(v);
+      tcRenderStatus(v);
+      tcFetchPage(v, v.older)
+        .then(function(body) {
+          v.olderBusy = false;
+          if (v !== tcView) return;
+          if (!body) {
+            tcRenderOlder(v);
+            tcRenderStatus(v);
+            return;
+          }
+          var msgs = tcMsgs(body);
+          var session = typeof body.session === "string" ? body.session : null;
+          if (body.reset === true || session !== v.session) {
+            // The topic was reset since this history was loaded: what came back is the
+            // newest page of the new session.
+            tcApplyMeta(v, body);
+            tcResetMessages(v, body);
+            tcAppend(v, msgs);
+            tcRenderOlder(v);
+            tcRenderStatus(v);
+            tcScrollBottom();
+            if (!v.count && v.older) tcLoadOlder(v, true);
+            return;
+          }
+          var doc = document.documentElement;
+          var heightBefore = doc.scrollHeight;
+          var yBefore = window.scrollY;
+          var added = tcPrepend(v, msgs);
+          v.older = typeof body.older === "string" && body.older ? body.older : null;
+          var again = false;
+          if (!added && v.older) {
+            // An empty page with more behind it (the server stopped at its scan budget).
+            v.auto += 1;
+            if (v.auto < TC_AUTO_PAGES) again = true;
+            else v.stalled = true;
+          } else {
+            v.auto = 0;
+          }
+          if (again) {
+            tcLoadOlder(v, true);
+            return;
+          }
+          tcRenderOlder(v);
+          tcRenderStatus(v);
+          if (added && v.count === added) tcScrollBottom();
+          else if (added) window.scrollTo(0, yBefore + (doc.scrollHeight - heightBefore));
+        })
+        .catch(function(err) {
+          v.olderBusy = false;
+          if (v !== tcView) return;
+          v.olderError = "Could not load older messages (" + liveErrText(err) + ").";
+          tcRenderOlder(v);
+          tcRenderStatus(v);
+        });
+    }
+
+    function tcRenderOlder(v) {
+      if (!tcOlderEl) return;
+      tcOlderEl.textContent = "";
+      if (!v.loaded || v.gone) { tcOlderEl.hidden = true; return; }
+      if (v.olderBusy) {
+        tcOlderEl.hidden = false;
+        tcOlderEl.appendChild(liveEl("div", "tc-older-note", v.auto ? "Still looking further back…" : "Loading older messages…"));
+        return;
+      }
+      if (!v.older) {
+        tcOlderEl.hidden = !v.count;
+        if (v.count) tcOlderEl.appendChild(liveEl("div", "tc-older-start", "Start of history"));
+        return;
+      }
+      tcOlderEl.hidden = false;
+      if (v.olderError) tcOlderEl.appendChild(liveEl("div", "tc-older-note tc-older-error", v.olderError));
+      else if (v.stalled) tcOlderEl.appendChild(liveEl("div", "tc-older-note", "Nothing to show in this stretch of the history."));
+      var btn = liveEl("button", "tc-older-btn", v.olderError ? "Try again" : v.stalled ? "Keep looking further back" : "Load older messages");
+      btn.type = "button";
+      btn.addEventListener("click", function() { tcLoadOlder(v, false); });
+      tcOlderEl.appendChild(btn);
+    }
+
+    function tcRenderStatus(v) {
+      if (!tcStatusEl) return;
+      tcStatusEl.textContent = "";
+      var cls = "live-status";
+      if (v.gone) {
+        cls += " tc-status-gone";
+        tcStatusEl.appendChild(liveEl("div", "", v.gone));
+        var back = liveEl("a", "tc-status-link", "Back to all chats");
+        back.href = "#chat";
+        tcStatusEl.appendChild(back);
+      } else if (v.error) {
+        cls += " live-status-error";
+        tcStatusEl.textContent = v.error;
+      } else if (!v.loaded) {
+        tcStatusEl.textContent = "Loading…";
+      } else if (!v.count && !v.older) {
+        cls += " live-status-wait";
+        tcStatusEl.textContent = "No messages yet";
+      } else if (!v.count && v.olderBusy) {
+        tcStatusEl.textContent = "Loading…";
+      }
+      if (tcStatusEl.className !== cls) tcStatusEl.className = cls;
+      tcStatusEl.hidden = !(v.gone || v.error || !v.loaded || !v.count);
+    }
+
+    // ── Chats: header (run banner, longjobs) ──
+
+    function tcApplyMeta(v, body) {
+      var title = liveStr(body.title) || "Chat";
+      var subtitle = liveStr(body.subtitle);
+      if (tcTitleEl && tcTitleEl.textContent !== title) tcTitleEl.textContent = title;
+      if (tcSubtitleEl && tcSubtitleEl.textContent !== subtitle) tcSubtitleEl.textContent = subtitle;
+      v.ticks = [];
+
+      var runs = liveArr(body.runs);
+      var runSig = JSON.stringify(runs.map(function(r) { return [r.ref, liveNum(r.startedAt)]; }));
+      if (tcRunEl) {
+        if (runSig !== v.runSig) {
+          v.runSig = runSig;
+          tcRunEl.textContent = "";
+          tcRunEl.hidden = runs.length === 0;
+          v.runTick = null;
+          if (runs.length) {
+            tcRunEl.href = "#live/" + encodeURIComponent(runs[0].ref);
+            tcRunEl.appendChild(liveEl("span", "tc-dot"));
+            tcRunEl.appendChild(liveEl("span", "tc-run-text", runs.length > 1 ? runs.length + " runs in progress" : "Run in progress"));
+            var started = liveNum(runs[0].startedAt);
+            if (started !== null) {
+              var runElapsed = liveEl("span", "live-elapsed", liveFmtDur(tcNow() - started));
+              tcRunEl.appendChild(runElapsed);
+              v.runTick = { group: "run", el: runElapsed, startedAt: started };
+            }
+            tcRunEl.appendChild(liveEl("span", "tc-run-open", "Open in Live →"));
+          }
+        }
+        if (v.runTick) v.ticks.push(v.runTick);
+      }
+
+      var lj = body.longjobs && typeof body.longjobs === "object" ? body.longjobs : {};
+      var running = liveArr(lj.running);
+      var finished = liveArr(lj.finished);
+      var jobsSig = JSON.stringify([running, finished].map(function(list) {
+        return list.map(function(j) { return [j.ref, liveStr(j.name), liveStr(j.state), liveNum(j.startedAt), liveNum(j.finishedAt), liveNum(j.exitCode), liveStr(j.model)]; });
+      }));
+      if (tcJobsEl && tcJobsSum && tcJobsList) {
+        if (jobsSig !== v.jobsSig) {
+          v.jobsSig = jobsSig;
+          v.jobTicks = [];
+          tcJobsEl.hidden = running.length + finished.length === 0;
+          tcJobsSum.textContent = "";
+          if (running.length) tcJobsSum.appendChild(liveEl("span", "tc-dot"));
+          var parts = [];
+          if (running.length) parts.push(running.length + " running");
+          if (finished.length) parts.push(finished.length + " finished");
+          tcJobsSum.appendChild(liveEl("span", "tc-jobs-label", "Longjobs"));
+          tcJobsSum.appendChild(liveEl("span", "tc-jobs-count", parts.join(" · ")));
+          tcJobsList.textContent = "";
+          running.forEach(function(j) { tcJobsList.appendChild(tcJobEntry(v, j, false)); });
+          finished.forEach(function(j) { tcJobsList.appendChild(tcJobEntry(v, j, true)); });
+        }
+        v.jobTicks.forEach(function(t) { v.ticks.push(t); });
+      }
+    }
+
+    // Same card as a Live list entry, and it opens the same Live detail.
+    function tcJobEntry(v, job, finished) {
+      var a = liveEl("a", "live-entry tc-job");
+      a.href = "#live/" + encodeURIComponent(job.ref);
+      var top = liveEl("div", "live-entry-top");
+      top.appendChild(liveEl("span", "live-entry-title", liveStr(job.name) || "longjob"));
+      if (finished) top.appendChild(liveExitChip({ exitCode: liveNum(job.exitCode), state: liveStr(job.state) }));
+      else top.appendChild(liveEl("span", "live-badge", "running"));
+      a.appendChild(top);
+      var meta = liveEl("div", "live-entry-meta");
+      var startedAt = liveNum(job.startedAt);
+      var finishedAt = liveNum(job.finishedAt);
+      if (finished) {
+        if (startedAt !== null && finishedAt !== null) meta.appendChild(liveEl("span", "", "ran " + liveFmtDur(finishedAt - startedAt)));
+        if (finishedAt !== null) meta.appendChild(liveEl("span", "", "finished " + liveFmtClock(finishedAt, false)));
+      } else if (startedAt !== null) {
+        meta.appendChild(liveEl("span", "", "started " + liveFmtClock(startedAt, false)));
+        var elapsed = liveEl("span", "live-elapsed", liveFmtDur(tcNow() - startedAt));
+        meta.appendChild(elapsed);
+        v.jobTicks.push({ group: "job", el: elapsed, startedAt: startedAt });
+      }
+      a.appendChild(meta);
+      return a;
+    }
+
+    function tcTick() {
+      var v = tcView;
+      if (!v || !tcShown || !liveVisible()) return;
+      var now = tcNow();
+      v.ticks.forEach(function(t) {
+        var text = liveFmtDur(now - t.startedAt);
+        if (t.el.textContent !== text) t.el.textContent = text;
+      });
+    }
+
+    // ── Chats: messages ──
+
+    function tcDayKey(ts) {
+      var n = liveNum(ts);
+      if (n === null || n <= 0) return null;
+      var d = new Date(n);
+      if (isNaN(d.getTime())) return null;
+      return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate();
+    }
+
+    function tcDaySep(ts) {
+      var d = new Date(ts);
+      var today = new Date();
+      var yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+      var text;
+      if (d.toDateString() === today.toDateString()) text = "Today";
+      else if (d.toDateString() === yesterday.toDateString()) text = "Yesterday";
+      else {
+        var opts = { weekday: "short", month: "short", day: "numeric" };
+        if (d.getFullYear() !== today.getFullYear()) opts.year = "numeric";
+        text = d.toLocaleDateString([], opts);
+      }
+      var sep = liveEl("div", "tc-day");
+      sep.appendChild(liveEl("span", "tc-day-text", text));
+      return sep;
+    }
+
+    function tcAppend(v, msgs) {
+      if (!tcMsgsEl) return 0;
+      var frag = document.createDocumentFragment();
+      var added = 0;
+      msgs.forEach(function(m) {
+        if (v.seen.has(m.id)) return;
+        v.seen.add(m.id);
+        var day = tcDayKey(m.ts);
+        if (day && day !== v.lastDay) {
+          var sep = tcDaySep(m.ts);
+          frag.appendChild(sep);
+          v.lastDay = day;
+          if (!v.firstDay) { v.firstDay = day; v.firstSep = sep; }
+        }
+        frag.appendChild(tcRenderMsg(m));
+        added += 1;
+      });
+      if (added) {
+        v.count += added;
+        tcMsgsEl.appendChild(frag);
+      }
+      return added;
+    }
+
+    function tcPrepend(v, msgs) {
+      if (!tcMsgsEl) return 0;
+      var frag = document.createDocumentFragment();
+      var added = 0;
+      var pageFirstDay = null;
+      var pageFirstSep = null;
+      var pageLastDay = null;
+      msgs.forEach(function(m) {
+        if (v.seen.has(m.id)) return;
+        v.seen.add(m.id);
+        var day = tcDayKey(m.ts);
+        if (day && day !== pageLastDay) {
+          var sep = tcDaySep(m.ts);
+          frag.appendChild(sep);
+          pageLastDay = day;
+          if (!pageFirstDay) { pageFirstDay = day; pageFirstSep = sep; }
+        }
+        frag.appendChild(tcRenderMsg(m));
+        added += 1;
+      });
+      if (!added) return 0;
+      if (pageLastDay) {
+        // The day this page ends on continues into what is already shown.
+        if (pageLastDay === v.firstDay && v.firstSep && v.firstSep.parentNode) v.firstSep.parentNode.removeChild(v.firstSep);
+        if (!v.lastDay) v.lastDay = pageLastDay;
+        v.firstDay = pageFirstDay;
+        v.firstSep = pageFirstSep;
+      }
+      v.count += added;
+      tcMsgsEl.insertBefore(frag, tcMsgsEl.firstChild);
+      return added;
+    }
+
+    function tcFmtTime(ts) {
+      var n = liveNum(ts);
+      if (n === null || n <= 0) return "";
+      var d = new Date(n);
+      if (isNaN(d.getTime())) return "";
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    }
+
+    // Bot replies are markdown-ish. Only fenced code gets its own box (so wide code scrolls
+    // inside it instead of stretching the page); everything else stays literal text.
+    function tcRich(text) {
+      var box = liveEl("div", "tc-rich");
+      var lines = text.split("\n");
+      var buf = [];
+      var code = false;
+      function flush() {
+        if (code) {
+          box.appendChild(liveEl("pre", "tc-code", buf.join("\n")));
+        } else {
+          var prose = buf.join("\n").replace(/^\n+|\n+$/g, "");
+          if (prose) box.appendChild(liveEl("div", "tc-text", prose));
+        }
+        buf = [];
+      }
+      for (var i = 0; i < lines.length; i++) {
+        if (lines[i].replace(/^\s+/, "").indexOf(TC_FENCE) === 0) {
+          flush();
+          code = !code;
+        } else {
+          buf.push(lines[i]);
+        }
+      }
+      flush();
+      if (!box.firstChild) box.appendChild(liveEl("div", "tc-text", text));
+      return box;
+    }
+
+    // Long text shows its first lines with a toggle. Messages are never re-rendered, so a
+    // later poll cannot collapse what the reader opened.
+    function tcBody(text, maxLines, maxChars, rich) {
+      var wrap = liveEl("div", "tc-body");
+      function full() {
+        return rich ? tcRich(text) : liveEl("div", "tc-text", text);
+      }
+      var lines = text.split("\n");
+      if (lines.length <= maxLines && text.length <= maxChars) {
+        wrap.appendChild(full());
+        return wrap;
+      }
+      var preview = lines.slice(0, maxLines).join("\n");
+      if (preview.length > maxChars) preview = preview.slice(0, maxChars);
+      preview = preview.replace(/\s+$/, "") + " …";
+      var label = lines.length > maxLines ? lines.length + " lines" : text.length + " chars";
+      var holder = liveEl("div", "tc-body-holder");
+      var btn = liveEl("button", "live-more tc-more");
+      btn.type = "button";
+      var open = false;
+      function paint() {
+        holder.textContent = "";
+        holder.appendChild(open ? full() : liveEl("div", "tc-text", preview));
+        btn.textContent = open ? "show less" : "show more (" + label + ")";
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        wrap.classList.toggle("tc-open", open);
+      }
+      btn.addEventListener("click", function() {
+        open = !open;
+        paint();
+      });
+      paint();
+      wrap.appendChild(holder);
+      wrap.appendChild(btn);
+      return wrap;
+    }
+
+    function tcExtras(box, m) {
+      var atts = Array.isArray(m.attachments) ? m.attachments.filter(function(a) { return typeof a === "string" && a; }) : [];
+      if (atts.length) {
+        var chips = liveEl("div", "tc-chips");
+        atts.slice(0, 12).forEach(function(a) { chips.appendChild(liveEl("span", "tc-chip", "📎 " + a)); });
+        if (atts.length > 12) chips.appendChild(liveEl("span", "tc-chip", "+" + (atts.length - 12) + " more"));
+        box.appendChild(chips);
+      }
+      if (m.truncated === true) box.appendChild(liveEl("div", "tc-trunc", "(truncated)"));
+    }
+
+    function tcRenderMsg(m) {
+      var role = liveStr(m.role);
+      var text = liveStr(m.text);
+      var time = tcFmtTime(m.ts);
+      var row = liveEl("div", "tc-msg");
+      if (role === "system") {
+        row.classList.add("tc-msg-system");
+        row.appendChild(liveEl("span", "tc-system-text", (text || liveStr(m.label) || "System event").slice(0, 300)));
+        return row;
+      }
+      if (role !== "user" && role !== "bot") {
+        row.classList.add("tc-msg-injected");
+        var head = liveEl("div", "tc-inj-head");
+        head.appendChild(liveEl("span", "tc-inj-label", "⚙ " + (liveStr(m.label) || "Injected turn")));
+        if (time) head.appendChild(liveEl("span", "tc-time", time));
+        row.appendChild(head);
+        if (text) row.appendChild(tcBody(text, 3, 220, false));
+        tcExtras(row, m);
+        return row;
+      }
+      row.classList.add(role === "user" ? "tc-msg-user" : "tc-msg-bot");
+      var meta = liveEl("div", "tc-msg-meta");
+      var sender = liveStr(m.sender);
+      if (sender) meta.appendChild(liveEl("span", "tc-sender", sender));
+      if (time) meta.appendChild(liveEl("span", "tc-time", time));
+      if (liveStr(m.reaction)) meta.appendChild(liveEl("span", "tc-reaction", "reacted " + m.reaction.slice(0, 16)));
+      if (meta.firstChild) row.appendChild(meta);
+      var bubble = liveEl("div", "tc-bubble");
+      var reply = m.replyTo && typeof m.replyTo === "object" ? m.replyTo : null;
+      if (reply && (liveStr(reply.who) || liveStr(reply.text))) {
+        var quote = liveEl("div", "tc-quote");
+        if (liveStr(reply.who)) quote.appendChild(liveEl("span", "tc-quote-who", reply.who));
+        if (liveStr(reply.text)) quote.appendChild(liveEl("span", "tc-quote-text", reply.text.slice(0, 300)));
+        bubble.appendChild(quote);
+      }
+      if (text) bubble.appendChild(tcBody(text, 30, 2000, role === "bot"));
+      tcExtras(bubble, m);
+      if (!bubble.firstChild) bubble.appendChild(liveEl("div", "tc-text tc-text-empty", "(no text)"));
+      row.appendChild(bubble);
+      return row;
+    }
+
+    // ── Chats: scrolling and wiring ──
+
+    function tcScrollBottom() {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      tcShowNewBtn(false);
+    }
+
+    function tcShowNewBtn(on) {
+      if (tcNewBtn) tcNewBtn.hidden = !on;
+    }
+
+    if (tcNewBtn) tcNewBtn.addEventListener("click", tcScrollBottom);
+
+    window.addEventListener("scroll", function() {
+      if (tcView && tcNewBtn && !tcNewBtn.hidden && liveNearBottom()) tcShowNewBtn(false);
+    }, { passive: true });
+
+    if (chatPanel) {
+      chatPanel.addEventListener("click", function(e) {
+        var link = e.target && e.target.closest ? e.target.closest("a") : null;
+        if (!link) return;
+        var plain = !e.metaKey && !e.ctrlKey && !e.shiftKey;
+        if (link.classList.contains("tc-row")) {
+          tcInAppNav = true;
+        } else if (link.classList.contains("tc-job") || link.id === "chat-topic-run") {
+          // Live's own Back then steps back in history, i.e. to this topic.
+          liveInAppNav = true;
+        } else if ((link.id === "chat-topic-back" || link.id === "chat-web-back") && tcInAppNav && plain) {
+          // Opened from the list: step back so the phone back button and this one agree.
+          // Opened by URL: nothing of ours is behind, so the link itself goes to the list.
+          e.preventDefault();
+          tcInAppNav = false;
+          history.back();
+        }
+      });
+    }
+
+    document.addEventListener("visibilitychange", function() {
+      if (!tcShown) return;
+      if (!liveVisible()) {
+        clearTimeout(tcList.timer);
+        tcList.timer = null;
+        if (tcView) { clearTimeout(tcView.timer); tcView.timer = null; }
+        return;
+      }
+      if (tcCurrent === "list" && !tcList.busy) tcScheduleList(0);
+      if (tcView && !tcView.busy) tcSchedulePoll(tcView, 0);
+    });
+
+    setInterval(tcTick, 1000);
+
     // ── Live (read-only view of running work) ──
     // All server data below is untrusted: it only ever reaches the DOM through
     // createElement + textContent, never through HTML strings.
@@ -1746,21 +2563,8 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       return { live: false, ref: null };
     }
 
-    function liveRoute() {
-      var r = liveParseHash();
-      if (!r.live) {
-        if (liveShown) setActiveTab("dashboard");
-        return;
-      }
-      if (!liveShown) setActiveTab("live");
-      else liveApplyRoute();
-    }
-
     // Called by setActiveTab for every tab change.
     function liveSetShown(on) {
-      if (!on && liveParseHash().live) {
-        history.pushState(null, "", location.pathname + location.search);
-      }
       liveShown = !!on;
       document.body.classList.toggle("live-active", liveShown);
       if (liveShown) {
@@ -1879,6 +2683,8 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
             badge: "longjob",
             model: liveStr(job.model) || "default model",
             cwd: liveStr(job.cwd),
+            topic: liveStr(job.threadTitle),
+            topicKey: liveStr(job.topicKey),
             startedAt: liveNum(job.startedAt),
           });
         });
@@ -1891,6 +2697,8 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
             title: liveStr(job.name) || "longjob",
             model: liveStr(job.model) || "default model",
             cwd: liveStr(job.cwd),
+            topic: liveStr(job.threadTitle),
+            topicKey: liveStr(job.topicKey),
             startedAt: liveNum(job.startedAt),
             finishedAt: liveNum(job.finishedAt),
             exitCode: liveNum(job.exitCode),
@@ -1931,6 +2739,18 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         liveList.ticks.push({ el: elapsed, startedAt: item.startedAt });
       }
       a.appendChild(meta);
+      if (item.topic) {
+        // The topic this longjob reports to. With a known key the chip opens that chat.
+        var topicRow = liveEl("div", "live-entry-topicrow");
+        var topicChip = liveEl("span", "live-entry-topic", "→ " + item.topic);
+        if (item.topicKey) {
+          topicChip.dataset.topicKey = item.topicKey;
+          topicChip.classList.add("live-entry-topic-link");
+          topicChip.setAttribute("role", "link");
+        }
+        topicRow.appendChild(topicChip);
+        a.appendChild(topicRow);
+      }
       if (item.cwd) a.appendChild(liveEl("div", "live-entry-cwd", item.cwd));
       return a;
     }
@@ -2014,6 +2834,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       var finishedAt = entry ? liveNum(entry.finishedAt) : null;
       var jobState = entry && isJob ? liveStr(entry.state) : "";
       var exitCode = entry && isJob ? liveNum(entry.exitCode) : null;
+      var topic = entry && isJob ? liveStr(entry.threadTitle) : "";
       var status = "running";
       var statusClass = "live-st-running";
       if (d.gone) { status = "no longer available"; statusClass = "live-st-ended"; }
@@ -2024,7 +2845,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       } else if (d.ended) { status = "ended"; statusClass = "live-st-ended"; }
       else if (!d.loaded) { status = "connecting…"; statusClass = "live-st-ended"; }
       var running = statusClass === "live-st-running";
-      var sig = JSON.stringify([title, model, status, running ? startedAt : null, running ? null : finishedAt, isJob]);
+      var sig = JSON.stringify([title, model, status, running ? startedAt : null, running ? null : finishedAt, isJob, topic]);
       if (sig === liveHeadSig) return;
       liveHeadSig = sig;
       liveHeadTick = null;
@@ -2033,6 +2854,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       if (isJob) liveDetailMeta.appendChild(liveEl("span", "live-badge", "longjob"));
       else if (entry && liveStr(entry.kind)) liveDetailMeta.appendChild(liveEl("span", "live-badge", entry.kind));
       if (model) liveDetailMeta.appendChild(liveEl("span", "", model));
+      if (topic) liveDetailMeta.appendChild(liveEl("span", "live-topic", "→ " + topic));
       liveDetailMeta.appendChild(liveEl("span", "live-st " + statusClass, status));
       if (running && startedAt !== null) {
         var el = liveEl("span", "live-elapsed", liveFmtDur(liveNow() - startedAt));
@@ -2380,6 +3202,13 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
 
     if (livePanel) {
       livePanel.addEventListener("click", function(e) {
+        var chip = e.target && e.target.closest ? e.target.closest(".live-entry-topic-link") : null;
+        if (chip && chip.dataset && chip.dataset.topicKey) {
+          e.preventDefault();
+          tcInAppNav = true;
+          appGo(tcHref(chip.dataset.topicKey));
+          return;
+        }
         var link = e.target && e.target.closest ? e.target.closest("a.live-entry") : null;
         if (link) liveInAppNav = true;
       });
@@ -2400,13 +3229,12 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     if (tabLiveBtn) {
       tabLiveBtn.addEventListener("click", function() {
         liveInAppNav = false;
-        if (location.hash !== "#live") location.hash = "#live";
-        else liveRoute();
+        appGo("#live");
       });
     }
 
-    window.addEventListener("hashchange", liveRoute);
-    window.addEventListener("popstate", liveRoute);
+    window.addEventListener("hashchange", appRoute);
+    window.addEventListener("popstate", appRoute);
 
     document.addEventListener("visibilitychange", function() {
       if (!liveShown) return;
@@ -2422,4 +3250,4 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
 
     setInterval(liveTickElapsed, 1000);
 
-    if (liveParseHash().live) liveRoute();`;
+    appRoute();`;
