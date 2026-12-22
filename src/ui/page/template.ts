@@ -18,7 +18,7 @@ export function htmlPage(): string {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
   <title>ClaudeClaw</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -226,16 +226,17 @@ ${pageStyles}
       </div>
     </div>
     <div id="chat-panel" class="chat-panel" hidden>
-      <div id="chat-list-view">
+      <div id="chat-list-view" class="tc-list-pane">
         <div class="live-inline-error" id="chat-list-error" role="status" hidden></div>
-        <div id="chat-list" class="tc-list">
+        <nav id="chat-list" class="tc-list" aria-label="Chats">
           <div class="live-empty">Loading…</div>
-        </div>
+        </nav>
       </div>
-      <div id="chat-topic-view" hidden>
+      <div id="chat-none-view" class="tc-none" hidden>Pick a chat on the left</div>
+      <div id="chat-topic-view" class="tc-topic-pane" hidden>
         <div class="tc-head" id="chat-topic-head">
           <div class="tc-head-row">
-            <a class="live-back" id="chat-topic-back" href="#chat" aria-label="Back to the list of chats">← Back</a>
+            <a class="live-back" id="chat-topic-back" href="#chat" aria-label="Back to the list of chats">← Back<span class="tc-unread tc-back-unread" id="chat-topic-back-unread" hidden></span></a>
             <div class="live-detail-info">
               <div class="live-detail-title" id="chat-topic-title"></div>
               <div class="tc-head-sub" id="chat-topic-subtitle"></div>
@@ -247,10 +248,20 @@ ${pageStyles}
             <div class="tc-jobs-list" id="chat-topic-jobs-list"></div>
           </details>
         </div>
-        <div class="tc-older" id="chat-topic-older" hidden></div>
-        <div class="tc-messages" id="chat-topic-messages" role="log" aria-label="Chat history"></div>
-        <div class="live-status" id="chat-topic-status" role="status"></div>
-        <button class="live-new-activity" id="chat-topic-new" type="button" hidden>↓ New messages</button>
+        <div class="tc-scroll" id="chat-topic-scroll" tabindex="-1">
+          <div class="tc-older" id="chat-topic-older" hidden></div>
+          <div class="tc-messages" id="chat-topic-messages" role="log" aria-label="Chat history"></div>
+          <div class="tc-messages tc-outbox" id="chat-topic-outbox" role="status" aria-label="Messages being sent" hidden></div>
+          <div class="live-status" id="chat-topic-status" role="status"></div>
+        </div>
+        <div class="tc-new-anchor"><button class="live-new-activity tc-new" id="chat-topic-new" type="button" hidden>↓ New messages</button></div>
+        <form class="tc-composer" id="chat-topic-form" hidden>
+          <div class="tc-composer-error" id="chat-topic-form-error" role="alert" hidden></div>
+          <div class="chat-form">
+            <textarea id="chat-topic-input" class="chat-input tc-input" placeholder="Message" aria-label="Message to this topic" rows="1" autocomplete="off"></textarea>
+            <button id="chat-topic-send" class="chat-send" type="submit">Send</button>
+          </div>
+        </form>
       </div>
       <div id="chat-web-view" class="chat-web" hidden>
         <div class="tc-web-head">

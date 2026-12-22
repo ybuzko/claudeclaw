@@ -11,9 +11,26 @@
 import { lstat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { cleanAssistantText, cleanUserPrompt, previewLine, userContentToRaw } from "./chatClean";
-import { isNoiseBuffer, openForRead, readAt } from "./liveTranscript";
+import { isNoiseBuffer, openForRead, parseLineBuffer, readAt } from "./liveTranscript";
+import type { LiveEvent } from "./liveTypes";
 
-export type ChatRole = "user" | "bot" | "injected" | "system";
+export type ChatRole = "user" | "bot" | "injected" | "system" | "activity";
+
+/** What the agent did between two messages, folded. `from`..`to` is what loads the detail. */
+export interface TurnActivity {
+  /** Byte range of the transcript lines, both on line starts. */
+  from: number;
+  to: number;
+  /** Tool calls of the main session. */
+  steps: number;
+  /** Some thinking text was recorded. */
+  thought: boolean;
+  /** Texts written along the way, before the final reply. */
+  notes: number;
+  /** Epoch ms: the prompt (or the first step, when the prompt is not known) and the reply (or last step). */
+  startedAt: number;
+  endedAt: number;
+}
 
 export interface TopicMessage {
   /** Stable across pages: `<line uuid>:<block index>` of the message's first line. */
@@ -29,6 +46,17 @@ export interface TopicMessage {
   /** Bot messages: the `[react:…]` emoji the reply carried. */
   reaction?: string;
   truncated?: boolean;
+  /** Sent from the web page: the id the page gave it. */
+  webId?: string;
+  /** role "activity" only. */
+  activity?: TurnActivity;
+}
+
+/** One item of a topic follow: a live event, or (kind "message") a conversation message. */
+export interface TopicEvent extends LiveEvent {
+  message?: TopicMessage;
+  /** Assistant messages: the API message the text belongs to (its parts arrive as separate lines). */
+  group?: string;
 }
 
 /** A single message's text is cut beyond this many characters. */
@@ -158,12 +186,29 @@ interface Piece {
   label?: string;
   replyTo?: { who: string; text: string };
   attachments?: string[];
+  webId?: string;
   /** Offset of the oldest line that contributed. */
   start: number;
 }
 
-/** The conversation content of one transcript line, or null (noise, tools, thinking, sidechains, garbage). */
-function parseChatLine(buf: Buffer | null, start: number, sessionKind: string | undefined): Piece | null {
+/** What a line says about the agent's work (as opposed to the conversation). */
+interface Work {
+  steps: number;
+  thought: boolean;
+  ts: number;
+  uuid: string;
+}
+
+/**
+ * The conversation content of one transcript line, or null (noise, tools, thinking, sidechains,
+ * garbage). Tool calls, tool results and recorded thinking are reported through `onWork`.
+ */
+function parseChatLine(
+  buf: Buffer | null,
+  start: number,
+  sessionKind: string | undefined,
+  onWork?: (work: Work) => void,
+): Piece | null {
   if (!buf) return null;
   let line = buf;
   if (line.length > 0 && line[line.length - 1] === CR) line = line.subarray(0, line.length - 1);
@@ -186,7 +231,10 @@ function parseChatLine(buf: Buffer | null, start: number, sessionKind: string | 
 
   if (o.type === "user") {
     const { raw, attachments, toolResult } = userContentToRaw(content);
-    if (toolResult) return null;
+    if (toolResult) {
+      onWork?.({ steps: 0, thought: false, ts, uuid });
+      return null;
+    }
     const cleaned = cleanUserPrompt(raw, {
       sessionKind,
       isCompactSummary: o.isCompactSummary === true,
@@ -197,12 +245,15 @@ function parseChatLine(buf: Buffer | null, start: number, sessionKind: string | 
     if (cleaned.sender) piece.sender = cleaned.sender;
     if (cleaned.label) piece.label = cleaned.label;
     if (cleaned.replyTo) piece.replyTo = cleaned.replyTo;
+    if (cleaned.webId) piece.webId = cleaned.webId;
     const all = [...(cleaned.attachments ?? []), ...(cleaned.role === "user" ? attachments : [])];
     if (all.length) piece.attachments = all;
     return piece;
   }
 
   const texts: string[] = [];
+  let steps = 0;
+  let thought = false;
   let first = 0;
   if (typeof content === "string") {
     if (content.trim()) texts.push(content);
@@ -210,11 +261,14 @@ function parseChatLine(buf: Buffer | null, start: number, sessionKind: string | 
     content.forEach((block, i) => {
       if (!block || typeof block !== "object") return;
       const b = block as Record<string, unknown>;
+      if (b.type === "tool_use" || b.type === "server_tool_use") steps++;
+      else if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) thought = true;
       if (b.type !== "text" || typeof b.text !== "string" || !b.text.trim()) return;
       if (texts.length === 0) first = i;
       texts.push(b.text);
     });
   }
+  if (steps || thought) onWork?.({ steps, thought, ts, uuid });
   if (texts.length === 0) return null;
   const apiId = (message as Record<string, unknown>).id;
   const piece: Piece = { role: "bot", id: `${uuid}:${first}`, ts, texts, start };
@@ -247,11 +301,40 @@ function finishPiece(piece: Piece): TopicMessage | null {
       msg.replyTo = { who: piece.replyTo.who, text: quoted.text };
     }
     if (piece.attachments) msg.attachments = piece.attachments;
+    if (piece.webId) msg.webId = piece.webId;
   }
   const capped = cap(text);
   msg.text = capped.text;
   if (capped.truncated) msg.truncated = true;
   return msg;
+}
+
+/**
+ * Line parser for following a topic: conversation lines become `message` events, tool calls,
+ * results, recorded thinking and API errors stay live events. Empty thinking says nothing here,
+ * and a compaction is already announced by its summary line.
+ */
+export function topicLineParser(sessionKind: string | undefined): (line: Buffer, start: number) => TopicEvent[] {
+  return (line, start) => {
+    const out: TopicEvent[] = [];
+    const piece = parseChatLine(line, start, sessionKind);
+    const message = piece ? finishPiece(piece) : null;
+    let placed = false;
+    const place = () => {
+      if (!piece || !message || placed) return;
+      placed = true;
+      const ev: TopicEvent = { id: `main:${message.id}`, ts: message.ts, kind: "message", agent: null, text: "", message };
+      if (piece.group) ev.group = piece.group;
+      out.push(ev);
+    };
+    for (const ev of parseLineBuffer(line, null)) {
+      if (ev.agent) out.push(ev);
+      else if (ev.kind === "prompt" || ev.kind === "text") place();
+      else if (ev.kind === "thinking" ? ev.text.trim() : ev.kind !== "system" || ev.text.startsWith("API error")) out.push(ev);
+    }
+    place(); // e.g. a compaction summary, or a prompt that is only an attachment
+    return out;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +349,13 @@ export interface ChatPageOptions {
   budgetBytes?: number;
   maxLineBytes?: number;
   sessionKind?: string;
+  /**
+   * Report what the agent did between messages as folded "activity" items. A text is the turn's
+   * reply only when nothing follows it in that turn; other texts count as notes of the activity.
+   */
+  activity?: boolean;
+  /** With `activity`: the reply of the turn `before` points into was already delivered. */
+  midTurn?: boolean;
 }
 
 export type ChatPageResult =
@@ -275,6 +365,10 @@ export type ChatPageResult =
       messages: TopicMessage[];
       /** Offset to pass as `before` for the next older page; null at the start of the transcript. */
       older: number | null;
+      /** `older` is inside a turn whose reply is on this page: pass `midTurn` along with it. */
+      midTurn: boolean;
+      /** Where the page's scan began: the end of the last complete line, when `before` was absent. */
+      end: number;
     }
   | { status: "missing" }
   | { status: "bad-cursor" };
@@ -295,9 +389,9 @@ export async function readChatPage(path: string, opts: ChatPageOptions): Promise
     const before = opts.before ?? size;
     if (!Number.isSafeInteger(before) || before < 0 || before > size) return { status: "bad-cursor" };
     const from = await alignToLineStart(fh, before);
-    if (from < 0) return { status: "ok", messages: [], older: null };
+    if (from < 0) return { status: "ok", messages: [], older: null, midTurn: false, end: 0 };
     const page = await collectMessages(fh, from, opts);
-    return { status: "ok", messages: page.messages, older: page.older > 0 ? page.older : null };
+    return { status: "ok", messages: page.messages, older: page.older > 0 ? page.older : null, midTurn: page.midTurn, end: from };
   } finally {
     await fh.close().catch(() => {});
   }
@@ -308,6 +402,8 @@ interface CollectOptions {
   budgetBytes?: number;
   maxLineBytes?: number;
   sessionKind?: string;
+  activity?: boolean;
+  midTurn?: boolean;
   /** Messages it rejects are passed over (they still count as scanned). */
   accept?: (msg: TopicMessage) => boolean;
 }
@@ -317,11 +413,17 @@ async function collectMessages(
   fh: FileHandle,
   from: number,
   opts: CollectOptions,
-): Promise<{ messages: TopicMessage[]; older: number }> {
+): Promise<{ messages: TopicMessage[]; older: number; midTurn: boolean }> {
   const limit = Math.max(1, opts.limit);
   const budget = Math.max(1, opts.budgetBytes ?? PAGE_SCAN_BYTES);
   const newestFirst: TopicMessage[] = [];
+  let count = 0; // messages; activity items do not use up the page
   let pending: Piece | null = null;
+  let act: (TurnActivity & { uuid: string }) | null = null;
+  /** Something newer of the turn being walked (backwards) was seen: older texts of it are notes. */
+  let replied = opts.midTurn === true;
+  let newerTs = 0; // of the message after the activity being collected
+  let lineEnd = from; // end of the line being looked at
   /** Start of the oldest line the page accounts for: the next page ends there. */
   let consumed = from;
   let full = false;
@@ -330,35 +432,78 @@ async function collectMessages(
     if (!pending) return;
     const msg = finishPiece(pending);
     consumed = pending.start;
+    if (pending.ts > 0) newerTs = pending.ts;
     pending = null;
-    if (msg && (!opts.accept || opts.accept(msg))) newestFirst.push(msg);
+    if (msg && (!opts.accept || opts.accept(msg))) {
+      newestFirst.push(msg);
+      count++;
+    }
+  };
+  const work = (w: Work, start: number, notes: number): void => {
+    if (!act) {
+      act = {
+        from: start, to: lineEnd, steps: 0, thought: false, notes: 0,
+        startedAt: w.ts, endedAt: replied && newerTs ? newerTs : w.ts, uuid: w.uuid,
+      };
+    }
+    replied = true;
+    act.from = start;
+    act.steps += w.steps;
+    act.thought ||= w.thought;
+    act.notes += notes;
+    if (w.ts > 0) act.startedAt = w.ts;
+    act.uuid = w.uuid;
+  };
+  const flushWork = (promptTs: number): void => {
+    if (!act) return;
+    const { uuid, ...activity } = act;
+    consumed = act.from;
+    act = null;
+    if (!activity.steps && !activity.thought && !activity.notes) return;
+    if (promptTs > 0) activity.startedAt = promptTs;
+    newestFirst.push({ id: `act:${uuid}`, role: "activity", text: "", ts: activity.startedAt, activity });
   };
 
   const scan = await scanBackward(
     fh,
     from,
     (line) => {
-      const piece = parseChatLine(line.buf, line.start, opts.sessionKind);
+      let did: Work | null = null;
+      const piece = parseChatLine(line.buf, line.start, opts.sessionKind, opts.activity ? (w) => { did = w; } : undefined);
       if (piece) {
-        if (pending && pending.role === "bot" && piece.role === "bot" && piece.group && piece.group === pending.group) {
+        const sameReply = pending !== null && pending.role === "bot" && piece.role === "bot" && !!piece.group && piece.group === pending.group;
+        if (pending && sameReply) {
           // An older line of the same assistant message: prepend.
           pending.texts = [...piece.texts, ...pending.texts];
           pending.id = piece.id;
           pending.start = piece.start;
           if (piece.ts > 0) pending.ts = piece.ts;
+        } else if (opts.activity && piece.role === "bot" && replied) {
+          flush();
+          work(did ?? { steps: 0, thought: false, ts: piece.ts, uuid: piece.id.split(":")[0] }, line.start, 1);
+          did = null;
         } else {
           flush();
-          if (newestFirst.length >= limit) {
+          flushWork(piece.role === "bot" ? 0 : piece.ts);
+          if (count >= limit) {
             full = true;
             return true; // `piece` is left for the next page
           }
           pending = piece;
+          replied = piece.role === "bot";
         }
-      } else if (!pending) {
+      }
+      if (did) {
+        // Work on a line of its own ends the reply; on the reply's own line it led up to it.
+        if (!piece) flush();
+        work(did, line.start, 0);
+      } else if (!pending && !act) {
         consumed = line.start;
       }
+      lineEnd = line.start;
       if (from - line.start >= budget) {
         flush();
+        flushWork(0);
         consumed = line.start;
         return true;
       }
@@ -370,9 +515,10 @@ async function collectMessages(
     // The start of the file — or a file truncated / rewritten while reading: what was
     // collected is still valid, and nothing older is.
     flush();
+    flushWork(0);
     consumed = 0;
   }
-  return { messages: newestFirst.reverse(), older: consumed };
+  return { messages: newestFirst.reverse(), older: consumed, midTurn: opts.activity === true && replied && consumed > 0 && !full };
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +540,30 @@ export interface ChatTail {
   preview: ChatPreview | null;
   /** Last message written by a person, single line; "" if none within the bound. */
   lastUser: string;
+  /** Timestamps of the newest messages (people's and the bot's replies), oldest first; what an unread count is made of. */
+  recent: number[];
+  /** More messages may exist before `recent[0]`. */
+  recentMore: boolean;
+}
+
+/** How many recent messages an unread count can tell apart. */
+export const RECENT_MAX = 20;
+/** Extra bytes a full tail scan spends on finding them, and only in transcripts touched lately. */
+const RECENT_SCAN_BYTES = 1024 * 1024;
+const RECENT_FILE_MS = 48 * 60 * 60_000;
+
+interface TailItem {
+  role: ChatRole;
+  ts: number;
+  text: string;
+}
+
+interface TailEntry extends CacheEntry<ChatTail> {
+  /** Offset the scan started from (a line start): an appended file is only read from here on. */
+  end: number;
+  ino: number;
+  items: TailItem[];
+  itemsMore: boolean;
 }
 
 interface CacheEntry<T> {
@@ -404,10 +574,10 @@ interface CacheEntry<T> {
 }
 
 const MAX_CACHE_ENTRIES = 2000;
-const tailCache = new Map<string, CacheEntry<ChatTail>>();
+const tailCache = new Map<string, TailEntry>();
 const headCache = new Map<string, CacheEntry<string>>();
 
-function cachePut<T>(cache: Map<string, CacheEntry<T>>, path: string, entry: CacheEntry<T>): void {
+function cachePut<E>(cache: Map<string, E>, path: string, entry: E): void {
   cache.delete(path);
   cache.set(path, entry);
   // Map keeps insertion order: drop the least recently written entries.
@@ -419,20 +589,21 @@ export function resetChatCaches(): void {
   headCache.clear();
 }
 
-async function fileStamp(path: string): Promise<{ size: number; mtimeMs: number; birthtimeMs: number } | null> {
+async function fileStamp(path: string): Promise<{ size: number; mtimeMs: number; birthtimeMs: number; ino: number } | null> {
   try {
     // lstat: a symlink is not a transcript.
     const st = await lstat(path);
-    return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, birthtimeMs: st.birthtimeMs } : null;
+    return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, birthtimeMs: st.birthtimeMs, ino: st.ino } : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Last conversation message of a transcript, from a bounded backwards scan. Cached per
- * (path, size, mtime): an unchanged transcript costs one lstat. Null when the file is
- * missing or not a regular file.
+ * Last conversation message of a transcript (and the times of the last few), from a bounded
+ * backwards scan. Cached per (path, size, mtime): an unchanged transcript costs one lstat, and
+ * one that grew is only read from where the previous scan began. Null when the file is missing
+ * or not a regular file.
  */
 export async function readChatTail(
   path: string,
@@ -443,38 +614,62 @@ export async function readChatTail(
   const budget = Math.max(1, opts.scanBytes ?? TAIL_SCAN_BYTES);
   const variant = `${opts.sessionKind ?? ""}|${budget}`;
   const hit = tailCache.get(path);
-  if (hit && hit.size === stamp.size && hit.mtimeMs === stamp.mtimeMs && hit.variant === variant) return hit.value;
+  const usable = hit && hit.variant === variant && hit.ino === stamp.ino ? hit : undefined;
+  if (usable && usable.size === stamp.size && usable.mtimeMs === stamp.mtimeMs) return usable.value;
 
-  const tail: ChatTail = { ...stamp, lastTs: 0, preview: null, lastUser: "" };
+  const show = (msg: TopicMessage): string => previewLine(msg.text || (msg.attachments ?? []).join(", "));
+  const itemsOf = (msgs: TopicMessage[]): TailItem[] =>
+    msgs.filter((m) => m.role !== "activity").map((m) => ({ role: m.role, ts: m.ts, text: show(m) }));
+  const scanOpts = { sessionKind: opts.sessionKind, activity: true, accept: (msg: TopicMessage) => show(msg) !== "" };
+
+  let items: TailItem[] = [];
+  let itemsMore = false;
+  let end = 0;
+  let lastUser = "";
   const opened = await openForRead(path);
   if (!opened) return null;
   try {
-    const from = await alignToLineStart(opened.fh, opened.size);
-    const show = (msg: TopicMessage): string => previewLine(msg.text || (msg.attachments ?? []).join(", "));
-    if (from > 0) {
-      // The newest message with something to show…
-      const last = await collectMessages(opened.fh, from, {
-        limit: 1,
-        budgetBytes: budget,
-        sessionKind: opts.sessionKind,
-        accept: (msg) => show(msg) !== "",
-      });
-      const msg = last.messages[0];
-      if (msg) {
-        tail.preview = { role: msg.role, text: show(msg) };
-        tail.lastTs = msg.ts;
-        if (msg.role === "user") tail.lastUser = tail.preview.text;
+    end = await alignToLineStart(opened.fh, opened.size);
+    if (usable && usable.end > 0 && end >= usable.end && end - usable.end <= budget && (await alignToLineStart(opened.fh, usable.end)) === usable.end) {
+      // Appended since the last scan: read just that.
+      items = usable.items;
+      itemsMore = usable.itemsMore;
+      lastUser = usable.value.lastUser;
+      if (end > usable.end) {
+        const page = await collectMessages(opened.fh, end, { ...scanOpts, limit: RECENT_MAX, budgetBytes: end - usable.end });
+        const added = itemsOf(page.messages);
+        if (page.older > usable.end) {
+          items = [];
+          itemsMore = true;
+        } else if (page.midTurn && items[items.length - 1]?.role === "bot") {
+          // The turn went on: what looked like its reply was a remark along the way.
+          items = items.slice(0, -1);
+        }
+        items = [...items, ...added];
       }
-      // …and, with what is left of the budget, the newest one a person wrote.
-      const left = budget - (from - last.older);
-      if (msg && msg.role !== "user" && last.older > 0 && left > 0) {
+    } else if (end > 0) {
+      // The newest message with something to show…
+      const last = await collectMessages(opened.fh, end, { ...scanOpts, limit: 1, budgetBytes: budget });
+      items = itemsOf(last.messages);
+      itemsMore = last.older > 0;
+      let left = budget - (end - last.older);
+      if (items.length && last.older > 0 && Date.now() - stamp.mtimeMs < RECENT_FILE_MS) {
+        // …the ones before it, where somebody may still have unread messages…
+        const before = await collectMessages(opened.fh, last.older, {
+          ...scanOpts, midTurn: last.midTurn, limit: RECENT_MAX - 1, budgetBytes: Math.min(RECENT_SCAN_BYTES, budget),
+        });
+        items = [...itemsOf(before.messages), ...items];
+        itemsMore = before.older > 0;
+        left = budget - (end - before.older);
+      } else if (items.length && items[0].role !== "user" && last.older > 0 && left > 0) {
+        // …or, with what is left of the budget, at least the newest one a person wrote.
         const user = await collectMessages(opened.fh, last.older, {
           limit: 1,
           budgetBytes: left,
           sessionKind: opts.sessionKind,
           accept: (m) => m.role === "user" && show(m) !== "",
         });
-        if (user.messages[0]) tail.lastUser = show(user.messages[0]);
+        if (user.messages[0]) lastUser = show(user.messages[0]);
       }
     }
   } catch {
@@ -482,7 +677,23 @@ export async function readChatTail(
   } finally {
     await opened.fh.close().catch(() => {});
   }
-  cachePut(tailCache, path, { size: stamp.size, mtimeMs: stamp.mtimeMs, variant, value: tail });
+  if (items.length > RECENT_MAX) {
+    items = items.slice(-RECENT_MAX);
+    itemsMore = true;
+  }
+  const newest = items[items.length - 1];
+  const user = items.findLast((i) => i.role === "user");
+  const tail: ChatTail = {
+    size: stamp.size,
+    mtimeMs: stamp.mtimeMs,
+    birthtimeMs: stamp.birthtimeMs,
+    lastTs: newest?.ts ?? 0,
+    preview: newest ? { role: newest.role, text: newest.text } : null,
+    lastUser: user?.text ?? lastUser,
+    recent: items.filter((i) => i.ts > 0 && (i.role === "user" || i.role === "bot")).map((i) => i.ts),
+    recentMore: itemsMore,
+  };
+  cachePut(tailCache, path, { size: stamp.size, mtimeMs: stamp.mtimeMs, variant, value: tail, end, ino: stamp.ino, items, itemsMore });
   return tail;
 }
 

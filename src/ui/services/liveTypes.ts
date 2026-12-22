@@ -73,7 +73,8 @@ export type LiveEventKind =
   | "thinking" // thinking block; text may be empty (stored redacted)
   | "tool_use"
   | "tool_result"
-  | "system"; // compaction boundaries and similar markers
+  | "system" // compaction boundaries and similar markers
+  | "message"; // Chats view only: a conversation message (see TopicEvent)
 
 export interface LiveEvent {
   /** Stable unique key: `<agentId or "main">:<line uuid>:<block index>`. */

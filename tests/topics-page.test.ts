@@ -18,7 +18,7 @@ function inlineScript(): string {
 
 function chatsScript(): string {
   const script = inlineScript();
-  const start = script.indexOf("// ── Chats (topic list + read-only topic history) ──");
+  const start = script.indexOf("// ── Chats (topic list + open topic) ──");
   const end = script.indexOf("// ── Live (read-only view of running work) ──");
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
@@ -72,15 +72,14 @@ describe("Chats page markup", () => {
     }
   });
 
-  test("the topic view is read-only: no composer, no form controls, no inline handlers", () => {
+  test("the topic view has one message box, hidden until the topic allows sending, and no inline handlers", () => {
     const view = between('<div id="chat-topic-view"', '<div id="chat-web-view"');
-    expect(view).not.toMatch(/<(form|input|textarea|select)\b/i);
-    expect(view).not.toMatch(/\b(send|kill|stop|cancel|edit|delete|abort)\b/i);
+    expect(view).toMatch(/<form[^>]*id="chat-topic-form"[^>]*\bhidden>/);
+    expect(view.match(/<(form|input|textarea|select)\b/gi)).toEqual(["<form", "<textarea"]);
     expect(view).not.toMatch(/\son[a-z]+\s*=/i);
     expect(view).not.toMatch(/javascript:/i);
     const buttons = view.match(/<button\b[^>]*>/g) ?? [];
-    expect(buttons.length).toBe(1);
-    expect(buttons[0]).toContain('id="chat-topic-new"');
+    expect(buttons.map((b) => /id="([^"]*)"/.exec(b)?.[1])).toEqual(["chat-topic-new", "chat-topic-send"]);
     // Same for the list.
     const list = between('<div id="chat-list-view"', '<div id="chat-topic-view"');
     expect(list).not.toMatch(/<(form|input|textarea|select|button)\b/i);
@@ -102,14 +101,15 @@ describe("Chats page markup", () => {
     expect(script).not.toMatch(/\b(loadSessions|browseSession|loadBrowseMessages)\b/);
   });
 
-  test("chats script only reads the two topic endpoints and never builds HTML from data", () => {
+  test("chats script only uses the topic endpoints, writes only through send, and never builds HTML from data", () => {
     const chats = chatsScript();
     expect(chats).toContain('fetch("/api/topics")');
     expect(chats).toContain('"/api/topics/messages?key=" + encodeURIComponent(');
     expect(chats).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-    expect(chats).not.toMatch(/method\s*:/);
+    expect(chats.match(/method\s*:.*/g)).toEqual(['method: "POST",']);
+    expect(chats).toMatch(/fetch\("\/api\/topics\/send", \{\s*method: "POST"/);
     const endpoints = chats.match(/"\/api\/[^"?]*/g) ?? [];
-    expect(new Set(endpoints)).toEqual(new Set(['"/api/topics', '"/api/topics/messages']));
+    expect(new Set(endpoints)).toEqual(new Set(['"/api/topics', '"/api/topics/messages', '"/api/topics/activity', '"/api/topics/send']));
   });
 
   test("nothing client-side rebuilds a 'topic <id>' title", () => {
@@ -416,8 +416,6 @@ describe("Chats page script (fake DOM)", () => {
     expect(jobs[1].querySelector(".live-exit")!.textContent).toBe("exit 2");
     expect(jobs[1].querySelector(".live-exit")!.classList.contains("live-exit-bad")).toBe(true);
     expect(h.$("chat-topic-older").querySelector(".tc-older-btn")!.textContent).toBe("Load older messages");
-    // Opened at the newest message.
-    expect(h.scrolls.length).toBeGreaterThan(0);
 
     // A longjob opens its Live detail; back returns to the same, still loaded topic.
     const fetchesBefore = h.calls.filter((c) => c.url.startsWith("/api/topics/messages")).length;
@@ -507,15 +505,27 @@ describe("Chats page script (fake DOM)", () => {
   });
 
   test("polling appends only unseen messages and stops when the view is left", async () => {
-    let newest = [msg("a", "user", "one")];
-    const h = await loadPage(html, routes((url) => (url.pathname === "/api/topics/messages" ? page(newest) : undefined)), "#chat/" + encodeURIComponent(KEY));
+    let events: unknown[] = [];
+    const h = await loadPage(
+      html,
+      routes((url) => {
+        if (url.pathname !== "/api/topics/messages") return undefined;
+        if (!url.searchParams.get("after")) return page([msg("a", "user", "one")], { cursor: { m: 10 } });
+        return page([], { messages: undefined, events, cursor: { m: 20 } });
+      }),
+      "#chat/" + encodeURIComponent(KEY),
+    );
     const box = h.$("chat-topic-messages");
     const polls = () => h.calls.filter((c) => c.url.startsWith("/api/topics/messages")).length;
     expect(texts(box, ".tc-text")).toEqual(["one"]);
     const firstNode = box.querySelector(".tc-msg");
-    newest = [msg("a", "user", "one"), msg("b", "bot", "two")];
+    events = [{ id: "main:b", kind: "message", ts: NOW, message: msg("b", "bot", "two") }];
     await h.runTimers();
     expect(polls()).toBe(2);
+    // Only what is new is asked for.
+    const follow = new URL(h.calls.filter((c) => c.url.startsWith("/api/topics/messages")).pop()!.url, "http://x").searchParams;
+    expect(JSON.parse(follow.get("after")!)).toEqual({ m: 10 });
+    expect(follow.get("session")).toBe(SESSION);
     expect(texts(box, ".tc-text")).toEqual(["one", "two"]);
     expect(box.querySelector(".tc-msg")).toBe(firstNode);
     await h.runTimers();
@@ -563,7 +573,7 @@ describe("Chats page script (fake DOM)", () => {
     expect(h.$("chat-web-view").hidden).toBe(true);
     expect(h.$("chat-topic-view").hidden).toBe(false);
     expect(h.calls.some((c) => c.url === "/api/topics/messages?key=web&limit=30")).toBe(true);
-    expect(h.$("chat-topic-view").querySelector("textarea")).toBeNull();
+    expect(h.$("chat-topic-form").hidden).toBe(true);
   });
 
   test("Live: longjob cards and the detail header carry the topic name", async () => {

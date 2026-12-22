@@ -1,5 +1,5 @@
 /**
- * Read-only "Chats" view: every conversation the daemon holds (one per Telegram topic,
+ * "Chats" view: every conversation the daemon holds (one per Telegram topic,
  * group chat, DM, Discord thread, paperclip project, agent, plus the global session and
  * untracked transcripts), with a preview, and its history in pages.
  *
@@ -7,7 +7,8 @@
  * `web`, `agent:<name>`, `session:<uuid>`, …); the key is validated against a strict shape
  * and then has to be found in the daemon's own session files (or, for `session:`, as a
  * transcript in this project's directory). Only the session id found there is turned into
- * a path. Nothing here writes, and nothing talks to Telegram.
+ * a path. Nothing here writes, and nothing talks to Telegram: sending a message from the page
+ * is `topicSend.ts` plus the Telegram handler.
  */
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -18,16 +19,27 @@ import {
   readChatFirstUser,
   readChatPage,
   readChatTail,
+  topicLineParser,
   type ChatPreview,
   type ChatTail,
+  type TopicEvent,
   type TopicMessage,
 } from "./chatTranscript";
 import { toLiveRunEntry, toLongjobEntry, type LongjobEntry } from "./live";
-import { projectSlug, projectsRoot, resolveTranscriptPath } from "./liveTranscript";
-import { isSessionId, SESSION_ID_RE, type LiveRun } from "./liveTypes";
+import {
+  followCursorFrom,
+  parseCursor,
+  projectSlug,
+  projectsRoot,
+  readTranscriptChunk,
+  readTranscriptRange,
+  resolveTranscriptPath,
+} from "./liveTranscript";
+import { isSessionId, SESSION_ID_RE, type LiveCursor, type LiveRun } from "./liveTypes";
 import { listLongjobs } from "./longjobs";
+import { listTopicSends, type TopicSend } from "./topicSend";
 
-export type { TopicMessage } from "./chatTranscript";
+export type { TopicEvent, TopicMessage } from "./chatTranscript";
 
 export type TopicKind =
   | "telegram-topic"
@@ -62,6 +74,10 @@ export interface TopicSummary {
   lastActiveAt: number;
   turnCount: number;
   preview: ChatPreview | null;
+  /** Times of the newest messages, oldest first: the page counts those past its read position. */
+  recent: number[];
+  /** Older messages than `recent[0]` may exist. */
+  recentMore: boolean;
   runs: TopicRunRef[];
   longjobs: { running: LongjobEntry[]; finished: LongjobEntry[] };
   busy: boolean;
@@ -73,33 +89,53 @@ export interface TopicListResponse {
   topics: TopicSummary[];
 }
 
-export interface TopicMessagesResponse {
+interface TopicViewState {
   ok: true;
+  /** Server clock, epoch ms. */
+  now: number;
   key: string;
   title: string;
   subtitle: string;
   kind: TopicKind;
-  /** Session the page belongs to. Send it back with `before`. */
+  /** Session the data belongs to. Send it back with `before` / `after`. */
   session: string | null;
-  /** Oldest first. */
-  messages: TopicMessage[];
-  /** Cursor for the next older page; null at the start of the transcript. */
-  older: string | null;
+  /** Follow position: send it back as `after` to get only what is new. Null while there is no transcript. */
+  cursor: LiveCursor | null;
   /** The client's cursor was for another session (the topic was reset): this is a fresh newest page. */
   reset?: boolean;
   runs: TopicRunRef[];
   longjobs: { running: LongjobEntry[]; finished: LongjobEntry[] };
   busy: boolean;
+  /** Messages can be sent from the page. */
+  canSend: boolean;
+  /** Messages sent from the page lately, with their state. */
+  sends: TopicSend[];
+}
+
+export interface TopicMessagesResponse extends TopicViewState {
+  /** Oldest first. */
+  messages: TopicMessage[];
+  /** Cursor for the next older page; null at the start of the transcript. */
+  older: string | null;
+}
+
+/** Answer to a request with `after`: what was appended since, in order. */
+export interface TopicFollowResponse extends TopicViewState {
+  events: TopicEvent[];
+  /** More is already available: ask again right away. */
+  more: boolean;
 }
 
 export type TopicMessagesResult =
-  | { status: 200; body: TopicMessagesResponse }
+  | { status: 200; body: TopicMessagesResponse | TopicFollowResponse }
   | { status: 400 | 404; body: { ok: false; error: string } };
 
 export interface TopicListOptions {
   now?: number;
   /** settings.discord.channelNames: channel / thread id → friendly name. */
   discordChannelNames?: Record<string, string>;
+  /** Telegram is configured and the page may send messages to its topics. */
+  sendEnabled?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +217,8 @@ function rootDir(): string {
 }
 
 interface Entry extends KeyInfo {
+  /** Has (or, in this process, had) a row in sessions.json. */
+  tracked?: boolean;
   sessionId?: string;
   createdAt?: number;
   lastUsedAt?: number;
@@ -223,6 +261,12 @@ function sessionFields(raw: unknown): Pick<Entry, "sessionId" | "createdAt" | "l
   return out;
 }
 
+/**
+ * Telegram topics seen in sessions.json by this process. `/reset` deletes a topic's row until its
+ * next message; the topic itself still exists, so it stays listed and can be written to.
+ */
+const seenTelegram = new Map<string, Map<string, KeyInfo>>();
+
 /** Every session the daemon tracks under `root`, by topic key. Missing or corrupt files contribute nothing. */
 async function loadTrackedEntries(root: string): Promise<Map<string, Entry>> {
   const entries = new Map<string, Entry>();
@@ -236,9 +280,17 @@ async function loadTrackedEntries(root: string): Promise<Map<string, Entry>> {
       const fields = sessionFields(raw);
       // A Telegram chat stays findable even when its row is broken; other rows need a session.
       if (!fields.sessionId && !info.kind.startsWith("telegram")) continue;
-      entries.set(info.key, { ...info, ...fields });
+      entries.set(info.key, { ...info, ...fields, tracked: true });
     }
   }
+  let seen = seenTelegram.get(root);
+  if (!seen) seenTelegram.set(root, (seen = new Map()));
+  for (const e of entries.values()) {
+    if (!e.kind.startsWith("telegram")) continue;
+    const { key, kind, chatId, threadId } = e;
+    seen.set(key, { key, kind, ...(chatId ? { chatId } : {}), ...(threadId ? { threadId } : {}) });
+  }
+  for (const [key, info] of seen) if (!entries.has(key)) entries.set(key, { ...info, turnCount: 0, tracked: true });
 
   const global = sessionFields(await readJson(join(stateDir, "session.json")));
   if (global.sessionId) entries.set("web", { key: "web", kind: "web", ...global });
@@ -373,6 +425,8 @@ function describeEntry(
 
 interface Activity {
   runs: TopicRunRef[];
+  /** Session of the newest run: the only place a topic's first turn can be found while it runs. */
+  runSession?: string;
   longjobs: { running: LongjobEntry[]; finished: LongjobEntry[] };
 }
 
@@ -397,6 +451,7 @@ async function collectActivity(now: number, names: TopicNamesData): Promise<Map<
     if (!key) continue;
     const entry = toLiveRunEntry(run, names);
     at(key).runs.push({ ref: entry.ref, title: entry.title, startedAt: run.startedAt });
+    if (isSessionId(run.sessionId)) at(key).runSession = run.sessionId.toLowerCase();
   }
   try {
     const jobs = await listLongjobs({ now });
@@ -471,6 +526,8 @@ async function buildRow(
     lastActiveAt: Math.floor(tail?.lastTs || entry.lastUsedAt || tail?.mtimeMs || entry.activityAt || entry.createdAt || 0),
     turnCount: entry.turnCount,
     preview: tail?.preview ?? null,
+    recent: tail?.recent ?? [],
+    recentMore: tail?.recentMore ?? false,
     runs: a.runs,
     longjobs: a.longjobs,
     busy: a.runs.length > 0 || a.longjobs.running.length > 0,
@@ -527,6 +584,8 @@ export const MAX_PAGE_LIMIT = 100;
 export interface TopicMessagesParams {
   /** Raw query values; null / "" = absent. */
   before?: string | null;
+  /** A follow cursor (JSON): return only what was appended since. */
+  after?: string | null;
   session?: string | null;
   limit?: string | null;
 }
@@ -558,21 +617,110 @@ export async function readTopicMessages(
     limit = Math.max(1, Math.min(MAX_PAGE_LIMIT, Number(params.limit)));
   }
   let before: number | undefined;
+  let midTurn = false;
   if (params.before !== null && params.before !== undefined && params.before !== "") {
-    if (!/^\d{1,16}$/.test(params.before)) return bad("invalid cursor");
-    before = Number(params.before);
+    // "r": the cursor points into a turn whose reply was on the page that issued it.
+    const m = /^(\d{1,16})(r?)$/.exec(params.before);
+    if (!m) return bad("invalid cursor");
+    before = Number(m[1]);
+    midTurn = m[2] === "r";
     if (!Number.isSafeInteger(before)) return bad("invalid cursor");
+  }
+  let after: LiveCursor | null = null;
+  if (params.after !== null && params.after !== undefined && params.after !== "") {
+    after = parseCursor(params.after);
+    if (!after || before !== undefined) return bad("invalid cursor");
   }
   const rawSession = params.session ?? "";
   if (rawSession !== "" && !isSessionId(rawSession)) return bad("invalid session");
 
+  const found = await locate(info, opts);
+  if (!found) return { status: 404, body: { ok: false, error: "not found" } };
+  const { entry, names, activity: a, session, path, now } = found;
+  const sameSession = session !== null && rawSession.toLowerCase() === session;
+  const reset = (before !== undefined || after !== null) && !sameSession;
+
+  const state: Omit<TopicViewState, "cursor"> = {
+    ok: true,
+    now,
+    key: entry.key,
+    ...(({ title, subtitle }) => ({ title, subtitle }))(describeEntry(entry, names, opts.discordChannelNames)),
+    kind: entry.kind,
+    session,
+    ...(reset ? { reset: true } : {}),
+    runs: a.runs,
+    longjobs: a.longjobs,
+    busy: a.runs.length > 0 || a.longjobs.running.length > 0,
+    canSend: opts.sendEnabled === true && isSendable(entry),
+    sends: listTopicSends(entry.key),
+  };
+
+  if (after && sameSession) {
+    const chunk = path
+      ? await readTranscriptChunk(path, after, { parseMain: topicLineParser(entry.kind), forgetIdleMs: FOLLOW_RECENT_MS })
+      : { events: [], cursor: after, more: false };
+    return {
+      status: 200,
+      body: { ...state, events: (chunk.events as TopicEvent[]).map(capEvent), cursor: chunk.cursor, more: chunk.more },
+    };
+  }
+
+  let messages: TopicMessage[] = [];
+  let older: string | null = null;
+  let cursor: LiveCursor | null = null;
+  if (path) {
+    const page = await readChatPage(path, {
+      before: sameSession ? before : undefined,
+      midTurn: sameSession && midTurn,
+      activity: true,
+      limit,
+      budgetBytes: opts.budgetBytes,
+      sessionKind: entry.kind,
+    });
+    if (page.status === "bad-cursor") return bad("invalid cursor");
+    if (page.status === "ok") {
+      messages = page.messages;
+      older = page.older === null ? null : `${page.older}${page.midTurn ? "r" : ""}`;
+      // Only the newest page is something to follow from.
+      if (before === undefined || reset) cursor = await followCursorFrom(path, page.end, FOLLOW_RECENT_MS);
+    }
+  }
+  return { status: 200, body: { ...state, messages, older, cursor } };
+}
+
+/** Subagents idle for longer than this are dropped from a follow cursor (and picked up again if they wake). */
+const FOLLOW_RECENT_MS = 10 * 60_000;
+/** Longest text of one step sent to the Chats view; the Live view has the rest. */
+export const MAX_STEP_CHARS = 20_000;
+
+function capEvent(ev: TopicEvent): TopicEvent {
+  if (ev.text.length <= MAX_STEP_CHARS) return ev;
+  return { ...ev, text: ev.text.slice(0, MAX_STEP_CHARS), truncated: true, fullLength: ev.fullLength ?? ev.text.length };
+}
+
+function isSendable(entry: Entry): boolean {
+  return entry.tracked === true && entry.kind.startsWith("telegram") && !!entry.chatId;
+}
+
+interface Located {
+  entry: Entry;
+  names: TopicNamesData;
+  activity: Activity;
+  session: string | null;
+  path: string | null;
+  now: number;
+}
+
+/**
+ * What a key leads to. It has to be something the daemon knows: a session row, a transcript of
+ * this project (for `session:`), or a Telegram thread with a job / run attached.
+ */
+async function locate(info: KeyInfo, opts: TopicListOptions): Promise<Located | null> {
   const now = opts.now ?? Date.now();
   const root = rootDir();
   const names = await readTopicNames(rootOverride ? join(root, ".claude", "claudeclaw", "topic-names.json") : undefined);
+  // Before the transcript is read: once a run is gone from here, everything it wrote is in the file.
   const activity = await collectActivity(now, names).catch(() => new Map<string, Activity>());
-
-  // The key has to lead to something the daemon knows: a session row, a transcript of this
-  // project (for `session:`), or a Telegram thread with a job / run attached.
   let entry: Entry | undefined;
   if (info.orphanId) {
     const found = await findProjectTranscript(root, info.orphanId);
@@ -582,44 +730,65 @@ export async function readTopicMessages(
     addActivityOnlyEntries(entries, activity);
     entry = entries.get(info.key);
   }
-  if (!entry) return { status: 404, body: { ok: false, error: "not found" } };
-
+  if (!entry) return null;
   const a = activity.get(entry.key) ?? NO_ACTIVITY;
-  const session = entry.sessionId ?? null;
-  const cursorMatches = before !== undefined && session !== null && rawSession.toLowerCase() === session;
-  const reset = before !== undefined && !cursorMatches;
+  if (!entry.sessionId && a.runSession) entry = { ...entry, sessionId: a.runSession };
+  return { entry, names, activity: a, session: entry.sessionId ?? null, path: transcriptPathOf(entry, root), now };
+}
 
-  let messages: TopicMessage[] = [];
-  let older: string | null = null;
-  const path = transcriptPathOf(entry, root);
-  if (path) {
-    const page = await readChatPage(path, {
-      before: cursorMatches ? before : undefined,
-      limit,
-      budgetBytes: opts.budgetBytes,
-      sessionKind: entry.kind,
-    });
-    if (page.status === "bad-cursor") return bad("invalid cursor");
-    if (page.status === "ok") {
-      messages = page.messages;
-      older = page.older === null ? null : String(page.older);
-    }
-  }
+/** A Telegram topic of this daemon that the page may write to, or null. */
+export async function findSendTarget(
+  rawKey: unknown,
+): Promise<{ key: string; kind: TopicKind; chatId: number; threadId?: number } | null> {
+  const info = parseTopicKey(rawKey);
+  if (!info || !info.kind.startsWith("telegram")) return null;
+  const entry = (await loadTrackedEntries(rootDir()).catch(() => new Map<string, Entry>())).get(info.key);
+  if (!entry || !isSendable(entry)) return null;
+  const chatId = Number(entry.chatId);
+  const threadId = entry.threadId === undefined ? undefined : Number(entry.threadId);
+  if (!Number.isSafeInteger(chatId) || (threadId !== undefined && !Number.isSafeInteger(threadId))) return null;
+  return { key: entry.key, kind: entry.kind, chatId, ...(threadId !== undefined ? { threadId } : {}) };
+}
 
+// ---------------------------------------------------------------------------
+// Activity detail
+// ---------------------------------------------------------------------------
+
+/** Transcript bytes one folded turn may cost to open; of a longer one the newest part is shown. */
+export const ACTIVITY_MAX_BYTES = 32 * 1024 * 1024;
+const ACTIVITY_AGENT_BYTES = 16 * 1024 * 1024;
+const ACTIVITY_MAX_EVENTS = 2000;
+
+export type TopicActivityResult =
+  | { status: 200; body: { ok: true; key: string; session: string; events: TopicEvent[]; cut: boolean } }
+  | { status: 400 | 404; body: { ok: false; error: string } };
+
+/** The steps behind one "activity" item: `from` / `to` as the item carried them. */
+export async function readTopicActivity(
+  rawKey: unknown,
+  params: { session?: string | null; from?: string | null; to?: string | null },
+  opts: TopicListOptions & { maxBytes?: number } = {},
+): Promise<TopicActivityResult> {
+  const fail = (status: 400 | 404, error: string): TopicActivityResult => ({ status, body: { ok: false, error } });
+  const info = parseTopicKey(rawKey);
+  if (!info) return fail(400, "invalid key");
+  if (!isSessionId(params.session)) return fail(400, "invalid session");
+  const offset = (raw: string | null | undefined): number => (raw && /^\d{1,16}$/.test(raw) ? Number(raw) : NaN);
+  const from = offset(params.from);
+  const to = offset(params.to);
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return fail(400, "invalid range");
+
+  const found = await locate(info, opts);
+  if (!found || !found.path || found.session !== params.session.toLowerCase()) return fail(404, "not found");
+  const range = await readTranscriptRange(found.path, from, to, {
+    maxBytes: opts.maxBytes ?? ACTIVITY_MAX_BYTES,
+    maxAgentBytes: ACTIVITY_AGENT_BYTES,
+    parseMain: topicLineParser(found.entry.kind),
+  });
+  if (!range) return fail(400, "invalid range");
+  const events = (range.events as TopicEvent[]).slice(-ACTIVITY_MAX_EVENTS).map(capEvent);
   return {
     status: 200,
-    body: {
-      ok: true,
-      key: entry.key,
-      ...(({ title, subtitle }) => ({ title, subtitle }))(describeEntry(entry, names, opts.discordChannelNames)),
-      kind: entry.kind,
-      session,
-      messages,
-      older,
-      ...(reset ? { reset: true } : {}),
-      runs: a.runs,
-      longjobs: a.longjobs,
-      busy: a.runs.length > 0 || a.longjobs.running.length > 0,
-    },
+    body: { ok: true, key: found.entry.key, session: found.session, events, cut: range.cut || events.length < range.events.length },
   };
 }

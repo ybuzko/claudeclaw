@@ -255,6 +255,11 @@ function flattenPages(pages: TopicMessagesResponse[]): TopicMessage[] {
   return [...pages].reverse().flatMap((p) => p.messages);
 }
 
+/** Conversation messages only (activity items do not count towards a page). */
+function said(messages: TopicMessage[]): TopicMessage[] {
+  return messages.filter((m) => m.role !== "activity");
+}
+
 const WRAPPER_REMNANTS = /\[Telegram from|\[thread:\d|<\/?untrusted-|\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC|<system-reminder>|\[react:/;
 
 // --- 1. list -------------------------------------------------------------------------------
@@ -619,7 +624,8 @@ function buildConversation(turns: number, bigEvery = 0): Built {
     lines.push(botLine([thinking()], ts + 1000, `msg_${i}_a`));
     lines.push(botLine([text(`working on ${i}`)], ts + 2000, `msg_${i}_a`));
     lines.push(botLine([toolUse(`echo ${i}`)], ts + 3000, `msg_${i}_a`));
-    expected.push({ role: "bot", text: `working on ${i}` });
+    // The remark and the tool call are what happened on the way to the reply.
+    expected.push({ role: "activity", text: "" });
     lines.push(toolResult(bigEvery && i % bigEvery === 0 ? 3 * 1024 * 1024 : 500, ts + 4000));
     lines.push(userLine("sidechain prompt", ts + 4500, { isSidechain: true }));
     lines.push(botLine([text("sidechain answer")], ts + 4600, `msg_${i}_side`, { isSidechain: true }));
@@ -667,15 +673,15 @@ describe("readTopicMessages", () => {
       expect(new Set(all.map((m) => m.id)).size).toBe(all.length);
       for (let i = 1; i < all.length; i++) expect(all[i].ts).toBeGreaterThanOrEqual(all[i - 1].ts);
       for (const p of pages) {
-        expect(p.messages.length).toBeLessThanOrEqual(limit);
+        expect(said(p.messages).length).toBeLessThanOrEqual(limit);
         expect(p.session).toBe(sid(1));
         expect(p.reset).toBeUndefined();
       }
       // Small pages fit the scan budget, so every page but the oldest is full. (A 100-message page
       // spans more than the budget of this 3-MB-tool-result-laden file, and comes back short.)
-      if (limit < 100) for (const p of pages.slice(0, -1)) expect(p.messages.length).toBe(limit);
+      if (limit < 100) for (const p of pages.slice(0, -1)) expect(said(p.messages).length).toBe(limit);
       expect(pages[pages.length - 1].older).toBeNull();
-      if (limit === 7) expect(pages.length).toBe(Math.ceil(built.expected.length / 7));
+      if (limit === 7) expect(pages.length).toBe(Math.ceil(built.expected.filter((e) => e.role !== "activity").length / 7));
     }
 
     // Ids do not depend on the page size that delivered them.
@@ -685,7 +691,7 @@ describe("readTopicMessages", () => {
 
     const first = await page(KEY);
     expect(first).toMatchObject({ ok: true, key: KEY, kind: "telegram-topic", title: "Topic 2038", subtitle: "Telegram · topic 2038", busy: false });
-    expect(first.messages.length).toBe(30); // default limit
+    expect(said(first.messages).length).toBe(30); // default limit
     const user = first.messages.find((m) => m.role === "user")!;
     expect(user.sender).toBe("braindancer3");
     const merged = first.messages.find((m) => m.text.includes("part two"))!;
@@ -701,9 +707,9 @@ describe("readTopicMessages", () => {
     writeSessions({ [KEY]: { sessionId: sid(1) } });
     const built = buildConversation(60);
     writeTranscript(sid(1), built.lines);
-    expect((await page(KEY, { limit: "0" })).messages.length).toBe(1);
-    expect((await page(KEY, { limit: "1" })).messages.length).toBe(1);
-    expect((await page(KEY, { limit: "5000" })).messages.length).toBe(100);
+    expect(said((await page(KEY, { limit: "0" })).messages).length).toBe(1);
+    expect(said((await page(KEY, { limit: "1" })).messages).length).toBe(1);
+    expect(said((await page(KEY, { limit: "5000" })).messages).length).toBe(100);
     expect(shape((await page(KEY, { limit: "1" })).messages)).toEqual(built.expected.slice(-1));
   });
 
@@ -800,7 +806,7 @@ describe("readTopicMessages", () => {
     expect(pages.filter((p) => p.messages.length === 0).length).toBeGreaterThanOrEqual(4);
     expect(shape(flattenPages(pages))).toEqual(built.expected);
     // Cursors strictly decrease: every call makes progress.
-    const cursors = pages.map((p) => (p.older === null ? 0 : Number(p.older)));
+    const cursors = pages.map((p) => (p.older === null ? 0 : parseInt(p.older, 10)));
     for (let i = 1; i < cursors.length; i++) expect(cursors[i]).toBeLessThan(cursors[i - 1]);
   });
 
@@ -827,7 +833,7 @@ describe("readTopicMessages", () => {
 
     chatReadStats.bytesRead = 0;
     const first = await page(KEY, { limit: "30" });
-    expect(first.messages.length).toBe(30);
+    expect(said(first.messages).length).toBe(30);
     expect(chatReadStats.bytesRead).toBeLessThan(2 * 1024 * 1024);
 
     // The legacy list is bounded too (tail + head scans), and finds both ends.
@@ -888,7 +894,7 @@ describe("readTopicMessages", () => {
       }),
       userLine("[2026-11-22 19:35:14 UTC-8]\nFleet dispatch: do FT-1", NOW - 2 * MIN),
       botLine([text("one")], NOW - MIN, "msg_2"),
-      botLine([text("two")], NOW - MIN + 1, "msg_3"), // a separate API message stays separate
+      botLine([text("two")], NOW - MIN + 1, "msg_3"), // the turn's last text is its reply
     ]);
     const body = await page(KEY);
     expect(body.messages.map(({ id, ts, ...rest }) => rest)).toEqual([
@@ -896,11 +902,11 @@ describe("readTopicMessages", () => {
       { role: "bot", text: "Sent.", attachments: ["file: result.csv"] },
       { role: "injected", text: 'Agent "Dig" finished', label: "Background task" },
       { role: "injected", text: "Fleet dispatch: do FT-1", label: "Injected" },
-      { role: "bot", text: "one" },
+      { role: "activity", text: "", activity: expect.objectContaining({ steps: 0, thought: false, notes: 1 }) },
       { role: "bot", text: "two" },
     ]);
     expect(JSON.stringify(body)).not.toMatch(/SECRET|\/home\/x/);
-    for (const m of body.messages) expect(m.id).toMatch(/^[0-9a-f-]{36}:\d+$/);
+    for (const m of said(body.messages)) expect(m.id).toMatch(/^[0-9a-f-]{36}:\d+$/);
 
     writeTranscript(sid(2), [
       userLine("[2026-11-22 19:35:14 UTC-8]\nProject: BOOK · thread paperclip:BOOK · workspace /w\n\nPaperclip wake event.", NOW - MIN),
@@ -1056,7 +1062,11 @@ describe("legacy session list", () => {
     try {
       const built = buildConversation(5);
       writeTranscript(sid(1), built.lines);
-      const visible = built.expected.filter((e) => e.role !== "system");
+      // The legacy endpoint knows no activity items: a remark is a message there.
+      let turn = 0;
+      const visible = built.expected
+        .filter((e) => e.role !== "system")
+        .map((e) => (e.role === "activity" ? { role: "bot", text: `working on ${turn++}` } : e));
       const last = await readSessionMessages(sid(1), 4, -1);
       expect(last.total).toBe(visible.length);
       expect(last.messages.map((m) => m.text)).toEqual(visible.slice(-4).map((e) => (e.role === "injected" ? `[Longjob wake] ${e.text}` : e.text)));

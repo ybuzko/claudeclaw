@@ -570,6 +570,11 @@ export async function start(args: string[] = []) {
             }
             await streamUserMessage("chat", message, onChunk, onUnblock, onAgentEvent);
           },
+          onTopicMessage: async (target, text, id, hooks) => {
+            // Loaded only when used: a host without Telegram never gets here.
+            const { deliverWebMessage } = await import("./telegram");
+            await deliverWebMessage(target, text, id, hooks);
+          },
         });
       } catch (err) {
         lastError = err;

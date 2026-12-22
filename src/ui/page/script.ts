@@ -1523,12 +1523,19 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     fetchUsage();
     setInterval(fetchUsage, 60_000);
 
-    // ── Chats (topic list + read-only topic history) ──
+    // ── Chats (topic list + open topic) ──
     // Everything the server returns here comes out of transcripts, i.e. it is untrusted:
     // it reaches the DOM only through createElement + textContent (liveEl), never through
     // HTML strings, and only ever lands in a URL after encodeURIComponent, behind "#".
-    var TC_LIST_MS = 10000;
-    var TC_POLL_MS = 7000;
+    var TC_LIST_MS = 5000;
+    // The list is not on screen (a phone showing a topic): only the unread count needs it.
+    var TC_LIST_BACK_MS = 8000;
+    var TC_POLL_MS = 4000;
+    // While the agent works or a message is on its way.
+    var TC_POLL_BUSY_MS = 1500;
+    var TC_MAX_CHARS = 8000;
+    // How long a message may stay unknown to the server before it counts as not sent.
+    var TC_LOST_MS = 20000;
     var TC_PAGE = 30;
     // Empty pages in a row that "load older" follows on its own before it hands control back.
     var TC_AUTO_PAGES = 6;
@@ -1549,15 +1556,99 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     var tcMsgsEl = $("chat-topic-messages");
     var tcStatusEl = $("chat-topic-status");
     var tcNewBtn = $("chat-topic-new");
+    var tcNoneView = $("chat-none-view");
+    var tcScrollEl = $("chat-topic-scroll");
+    var tcOutboxEl = $("chat-topic-outbox");
+    var tcBackUnread = $("chat-topic-back-unread");
+    var tcForm = $("chat-topic-form");
+    var tcFormError = $("chat-topic-form-error");
+    var tcInput = $("chat-topic-input");
 
     var tcShown = false;
     var tcCurrent = null;
     var tcInAppNav = false;
+    var tcFocusNext = false;
+    // Room for the list and a chat side by side; the stylesheet uses the same width.
+    var tcWideQuery = window.matchMedia ? window.matchMedia("(min-width: 900px)") : null;
     var tcList = { data: null, skew: 0, sig: null, busy: false, timer: null, fails: 0, nodes: new Map(), times: [], showOlder: false, scrollY: 0 };
     var tcView = null;
 
     function tcNow() {
       return Date.now() + tcList.skew;
+    }
+
+    function tcWide() {
+      return !!(tcWideQuery && tcWideQuery.matches);
+    }
+
+    // ── Chats: what the browser remembers (read positions, drafts, unsent messages) ──
+    // Always read back before a change, so two tabs do not undo each other's.
+
+    var tcMemory = {};
+
+    function tcStoreGet(name) {
+      var parsed = null;
+      try { parsed = JSON.parse(localStorage.getItem("claudeclaw.chat." + name) || "null"); } catch (_) { parsed = null; }
+      if (!parsed && tcMemory[name]) parsed = JSON.parse(tcMemory[name]);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    }
+
+    function tcStoreSet(name, value) {
+      var text = JSON.stringify(value);
+      try {
+        localStorage.setItem("claudeclaw.chat." + name, text);
+        delete tcMemory[name];
+      } catch (_) {
+        tcMemory[name] = text; // storage full or blocked: at least keep it while the page lives
+      }
+    }
+
+    // Read positions: { base, keys: { topic key: time } }, server time. A topic without its own
+    // entry is read up to base, the moment of the first visit.
+    function tcReadState() {
+      var r = tcStoreGet("read");
+      return {
+        base: r && liveNum(r.base) !== null ? r.base : null,
+        keys: new Map(Object.entries(r && r.keys && typeof r.keys === "object" ? r.keys : {}).filter(function(e) { return liveNum(e[1]) !== null; })),
+      };
+    }
+
+    function tcReadBaseline(now) {
+      if (now === null || tcReadState().base !== null) return;
+      tcStoreSet("read", { base: now, keys: {} });
+    }
+
+    function tcMarkRead(key, at) {
+      if (!at) return;
+      var r = tcReadState();
+      var known = r.keys.get(key);
+      if ((known !== undefined ? known : r.base || 0) >= at) return;
+      r.keys.set(key, at);
+      tcStoreSet("read", { base: r.base, keys: Object.fromEntries(r.keys) });
+    }
+
+    // { count, exact }: how many of the topic's messages are newer than its read position.
+    function tcUnread(t, read) {
+      var recent = Array.isArray(t.recent) ? t.recent.filter(function(n) { return liveNum(n) !== null; }) : [];
+      var known = read.keys.get(t.key);
+      var at = known !== undefined ? known : read.base;
+      if (at === null) return { count: 0, exact: true };
+      var count = recent.filter(function(n) { return n > at; }).length;
+      return { count: count, exact: count < recent.length || t.recentMore !== true };
+    }
+
+    // The topic on screen (a covered or background tab does not count as reading it).
+    function tcOpenKey() {
+      if (!tcShown || !liveVisible()) return null;
+      return tcCurrent === "web" ? "web" : tcCurrent === "topic" && tcView ? tcView.key : null;
+    }
+
+    function tcUnreadPaint(el, n) {
+      // Not countable (everything known is new, and there is more): a few get a dot, many a "20+".
+      var text = !n.count ? "" : n.exact ? String(n.count) : n.count >= 10 ? n.count + "+" : "•";
+      if (el.textContent !== text) el.textContent = text;
+      el.hidden = !n.count;
+      if (n.count) el.setAttribute("aria-label", n.exact ? n.count + " unread" : "unread messages");
     }
 
     function tcHref(key) {
@@ -1595,34 +1686,41 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       if (!tcShown) return;
       var r = tcParseHash();
       var prev = tcCurrent;
-      if (prev === "list" && r.view !== "list") tcList.scrollY = window.scrollY;
+      // Only a chat opened straight from the list has the list behind it.
+      if (prev && prev !== "list" && r.view !== "list") tcInAppNav = false;
       tcCurrent = r.view;
-      if (tcListView) tcListView.hidden = r.view !== "list";
-      if (tcTopicView) tcTopicView.hidden = r.view !== "topic";
-      if (tcWebView) tcWebView.hidden = r.view !== "web";
-      document.body.classList.toggle("chat-detail", r.view !== "list");
+      tcLayout();
+      if (!tcList.busy) tcScheduleList(0);
       if (r.view === "topic") {
-        clearTimeout(tcList.timer);
-        tcList.timer = null;
         // hashchange and popstate both report one navigation: the second call is a no-op.
         if (tcView && tcView.key === r.key && prev === "topic") return;
         if (tcView && tcView.key === r.key && tcView.loaded && !tcView.gone) tcResumeView();
         else tcOpenView(r.key);
+        tcRenderMarks();
         return;
       }
       tcCloseView();
-      if (r.view === "web") {
-        clearTimeout(tcList.timer);
-        tcList.timer = null;
-        if (prev === "web") return;
-        window.scrollTo(0, 0);
+      tcRenderMarks();
+      if (r.view === "web" && prev !== "web") {
         renderChatHistory();
         // A phone would pop its keyboard over the history; only a mouse user gets the focus.
         if (chatInput && window.matchMedia && window.matchMedia("(pointer: fine)").matches) chatInput.focus();
-        return;
       }
-      if (prev && prev !== "list") window.scrollTo(0, tcList.scrollY || 0);
-      if (!tcList.busy) tcScheduleList(0);
+    }
+
+    // Which panes are on screen: both when there is room, else the list or the chat.
+    function tcLayout() {
+      var wide = tcWide();
+      var view = tcCurrent;
+      if (!view) return;
+      var listWasHidden = tcListView && tcListView.hidden;
+      if (tcListView) tcListView.hidden = !wide && view !== "list";
+      if (tcNoneView) tcNoneView.hidden = !wide || view !== "list";
+      if (tcTopicView) tcTopicView.hidden = view !== "topic";
+      if (tcWebView) tcWebView.hidden = view !== "web";
+      document.body.classList.toggle("chat-detail", view !== "list");
+      // A hidden element forgets its scroll position.
+      if (tcListView && listWasHidden && !tcListView.hidden) tcListView.scrollTop = tcList.scrollY || 0;
     }
 
     // ── Chats: list ──
@@ -1630,13 +1728,13 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     function tcScheduleList(delay) {
       clearTimeout(tcList.timer);
       tcList.timer = null;
-      if (!tcShown || tcCurrent !== "list" || !liveVisible()) return;
+      if (!tcShown || !liveVisible()) return;
       tcList.timer = setTimeout(tcFetchList, delay);
     }
 
     function tcFetchList() {
       tcList.timer = null;
-      if (!tcShown || tcCurrent !== "list" || !liveVisible() || tcList.busy) return;
+      if (!tcShown || !liveVisible() || tcList.busy) return;
       tcList.busy = true;
       fetch("/api/topics")
         .then(function(res) {
@@ -1649,6 +1747,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
           var now = liveNum(data.now);
           tcList.skew = now === null ? 0 : now - Date.now();
           tcList.data = data;
+          tcReadBaseline(now);
           tcSetListError("");
           tcRenderList();
         })
@@ -1664,7 +1763,8 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         })
         .then(function() {
           tcList.busy = false;
-          tcScheduleList(tcList.fails ? Math.min(TC_LIST_MS * Math.pow(2, tcList.fails), 60000) : TC_LIST_MS);
+          var base = tcListView && tcListView.hidden ? TC_LIST_BACK_MS : TC_LIST_MS;
+          tcScheduleList(tcList.fails ? Math.min(base * Math.pow(2, tcList.fails), 60000) : base);
         });
     }
 
@@ -1764,6 +1864,9 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       top.appendChild(liveEl("span", "tc-row-title", model.title));
       var time = liveEl("span", "tc-row-time", tcFmtAgo(model.at));
       top.appendChild(time);
+      var unread = liveEl("span", "tc-unread");
+      unread.hidden = true;
+      top.appendChild(unread);
       a.appendChild(top);
       var pv = liveEl("div", "tc-row-preview");
       if (model.text) {
@@ -1784,7 +1887,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         meta.appendChild(badge);
       }
       a.appendChild(meta);
-      return { el: a, time: time, at: model.at };
+      return { el: a, time: time, at: model.at, key: model.key, unread: unread };
     }
 
     function tcPlanNode(item) {
@@ -1809,6 +1912,10 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       var sig = JSON.stringify(plan);
       if (sig !== tcList.sig) {
         tcList.sig = sig;
+        // A row that is rebuilt or moved would drop the keyboard focus.
+        var active = document.activeElement;
+        var focusId = null;
+        tcList.nodes.forEach(function(node, id) { if (node.el === active) focusId = id; });
         var next = new Map();
         var times = [];
         var ordered = [];
@@ -1835,14 +1942,46 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         }
         tcList.nodes = next;
         tcList.times = times;
+        if (focusId !== null && next.has(focusId) && document.activeElement !== next.get(focusId).el) next.get(focusId).el.focus({ preventScroll: true });
       }
+      tcRenderMarks();
       tcList.times.forEach(function(node) {
         var text = tcFmtAgo(node.at);
         if (node.time.textContent !== text) node.time.textContent = text;
       });
     }
 
-    // ── Chats: one topic (read-only) ──
+    // The open row and the unread markers. They change without the rows' data changing, so they
+    // are painted onto the existing elements.
+    function tcRenderMarks() {
+      var open = tcOpenKey();
+      var read = tcReadState();
+      var others = 0;
+      tcTopics().forEach(function(t) {
+        var n = tcUnread(t, read);
+        if (t.key === open && n.count) {
+          tcMarkRead(t.key, Math.max.apply(null, t.recent));
+          n = { count: 0, exact: true };
+        }
+        if (n.count) others += 1;
+        var node = tcList.nodes.get("row:" + t.key);
+        if (node && node.unread) {
+          tcUnreadPaint(node.unread, n);
+          node.el.classList.toggle("tc-row-unread", n.count > 0);
+        }
+      });
+      var current = tcCurrent === "web" ? "web" : tcCurrent === "topic" && tcView ? tcView.key : null;
+      tcList.nodes.forEach(function(node) {
+        if (!node.key) return;
+        var on = node.key === current;
+        node.el.classList.toggle("tc-row-open", on);
+        if (on) node.el.setAttribute("aria-current", "true");
+        else node.el.removeAttribute("aria-current");
+      });
+      if (tcBackUnread) tcUnreadPaint(tcBackUnread, { count: others, exact: true });
+    }
+
+    // ── Chats: one topic ──
 
     function tcOpenView(key) {
       tcCloseView();
@@ -1851,7 +1990,11 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         loaded: false, gone: "", error: "", busy: false, timer: null, fails: 0,
         olderBusy: false, olderError: "", auto: 0, stalled: false,
         firstDay: null, firstSep: null, lastDay: null,
-        runSig: null, jobsSig: null, runTick: null, jobTicks: [], ticks: [], scrollY: 0,
+        runSig: null, jobsSig: null, runTick: null, jobTicks: [], ticks: [], scrollY: 0, pinned: true,
+        cursor: null, runs: [], lastTs: 0, lastUserTs: 0, canSend: false,
+        // The turn at the end of the chat: its folded activity, and its newest text (the reply, so far).
+        turn: { act: null, bubble: null, startedAt: 0 },
+        headAct: null, webSeen: new Set(), settled: new Set(), doneSeen: new Map(), outSig: null,
       };
       tcView = v;
       if (tcMsgsEl) tcMsgsEl.textContent = "";
@@ -1861,6 +2004,10 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       if (tcTitleEl) tcTitleEl.textContent = known ? liveStr(known.title) || "Chat" : "Chat";
       if (tcSubtitleEl) tcSubtitleEl.textContent = known ? liveStr(known.subtitle) : "";
       tcShowNewBtn(false);
+      if (tcForm) tcForm.hidden = true;
+      tcSetFormError("");
+      tcLoadDraft(key);
+      tcRenderOutbox(v, []);
       tcRenderOlder(v);
       tcRenderStatus(v);
       tcPoll(v);
@@ -1880,8 +2027,6 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       if (!v) return;
       clearTimeout(v.timer);
       v.timer = null;
-      v.scrollY = window.scrollY;
-      tcShowNewBtn(false);
     }
 
     // Coming back to the topic that is still loaded (browser back from a Live detail):
@@ -1889,7 +2034,8 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     function tcResumeView() {
       var v = tcView;
       if (!v) return;
-      window.scrollTo(0, v.scrollY || 0);
+      if (v.pinned) tcScrollBottom();
+      else if (tcScrollEl) tcScrollEl.scrollTop = v.scrollY || 0;
       if (!v.busy) tcSchedulePoll(v, 0);
     }
 
@@ -1906,10 +2052,15 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       return url;
     }
 
+    // Only what was appended since the last answer.
+    function tcFollowUrl(v) {
+      return "/api/topics/messages?key=" + encodeURIComponent(v.key) + "&after=" + encodeURIComponent(JSON.stringify(v.cursor)) + "&session=" + encodeURIComponent(v.session);
+    }
+
     // Resolves to the response body, or to null after marking the view as gone (404 / 400).
-    function tcFetchPage(v, before) {
+    function tcFetchPage(v, url) {
       var status = 0;
-      return fetch(tcPageUrl(v, before))
+      return fetch(url)
         .then(function(res) {
           status = res.status;
           return res.json().catch(function() { return null; });
@@ -1930,7 +2081,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     function tcPoll(v) {
       if (v !== tcView || v.busy || v.gone || !tcShown || !liveVisible()) return;
       v.busy = true;
-      tcFetchPage(v, null)
+      tcFetchPage(v, v.cursor && v.session ? tcFollowUrl(v) : tcPageUrl(v, null))
         .then(function(body) {
           v.busy = false;
           if (v !== tcView) return;
@@ -1939,7 +2090,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
             tcRenderStatus(v);
             return;
           }
-          tcHandleNewest(v, body);
+          tcHandle(v, body);
         })
         .catch(function(err) {
           v.busy = false;
@@ -1966,35 +2117,59 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       v.auto = 0;
       v.stalled = false;
       v.olderError = "";
+      v.turn = { act: null, bubble: null, startedAt: 0 };
+      v.headAct = null;
+      v.lastTs = 0;
+      v.lastUserTs = 0;
+      v.webSeen = new Set();
+      v.doneSeen = new Map();
       v.session = typeof body.session === "string" ? body.session : null;
       v.older = typeof body.older === "string" && body.older ? body.older : null;
       if (tcMsgsEl) tcMsgsEl.textContent = "";
     }
 
-    function tcHandleNewest(v, body) {
+    // Any answer to a poll: the newest page (first load, or the topic moved to another session),
+    // or the events since the last one.
+    function tcHandle(v, body) {
       var first = !v.loaded;
-      var pin = first || liveNearBottom();
+      var pin = first || tcNearBottom();
       v.loaded = true;
       v.fails = 0;
       v.error = "";
+      v.runs = liveArr(body.runs);
+      v.canSend = body.canSend === true;
       tcApplyMeta(v, body);
-      var msgs = tcMsgs(body);
-      var session = typeof body.session === "string" ? body.session : null;
-      var replace = first || session !== v.session;
-      // None of the newest page is on screen: too much happened since the last poll to
-      // stitch it on, so start again from the newest page.
-      if (!replace && v.count && msgs.length && !msgs.some(function(m) { return v.seen.has(m.id); })) replace = true;
-      if (replace) {
-        tcResetMessages(v, body);
-        pin = true;
+      var added = 0;
+      var replace = false;
+      if (Array.isArray(body.events)) {
+        added = tcAppend(v, body.events.filter(function(ev) { return ev && typeof ev === "object" && typeof ev.id === "string" && ev.id; }));
+      } else {
+        var session = typeof body.session === "string" ? body.session : null;
+        // Without a transcript yet there is nothing to follow: the page is asked for again.
+        replace = first || session !== v.session || body.reset === true || !!body.cursor;
+        if (replace) {
+          tcResetMessages(v, body);
+          pin = true;
+          tcAppend(v, tcMsgs(body));
+        }
       }
-      var added = tcAppend(v, msgs);
+      v.cursor = body.cursor && typeof body.cursor === "object" ? body.cursor : null;
+      if (!body.more) tcSyncTurn(v);
+      added += tcSyncSends(v, Array.isArray(body.sends) ? body.sends : [], first || replace);
+      if (tcForm && tcForm.hidden === v.canSend) {
+        tcForm.hidden = !v.canSend;
+        tcSizeInput();
+        if (v.canSend && tcFocusNext && tcInput) tcInput.focus();
+        tcFocusNext = false;
+      }
       tcRenderOlder(v);
       tcRenderStatus(v);
       if (pin) tcScrollBottom();
       else if (added) tcShowNewBtn(true);
+      if (tcOpenKey() === v.key) tcMarkRead(v.key, v.lastTs);
       if (replace && !v.count && v.older) tcLoadOlder(v, true);
-      tcSchedulePoll(v, TC_POLL_MS);
+      var waiting = tcOutboxOf(v.key).some(function(m) { return m.state === "sending" || m.state === "queued" || m.state === "working"; });
+      tcSchedulePoll(v, body.more === true ? 0 : v.runs.length || waiting ? TC_POLL_BUSY_MS : TC_POLL_MS);
     }
 
     function tcLoadOlder(v, auto) {
@@ -2005,7 +2180,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       v.stalled = false;
       tcRenderOlder(v);
       tcRenderStatus(v);
-      tcFetchPage(v, v.older)
+      tcFetchPage(v, tcPageUrl(v, v.older))
         .then(function(body) {
           v.olderBusy = false;
           if (v !== tcView) return;
@@ -2021,16 +2196,17 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
             // newest page of the new session.
             tcApplyMeta(v, body);
             tcResetMessages(v, body);
+            v.cursor = body.cursor && typeof body.cursor === "object" ? body.cursor : null;
             tcAppend(v, msgs);
+            tcSyncTurn(v);
             tcRenderOlder(v);
             tcRenderStatus(v);
             tcScrollBottom();
             if (!v.count && v.older) tcLoadOlder(v, true);
             return;
           }
-          var doc = document.documentElement;
-          var heightBefore = doc.scrollHeight;
-          var yBefore = window.scrollY;
+          var heightBefore = tcScrollEl ? tcScrollEl.scrollHeight : 0;
+          var yBefore = tcScrollEl ? tcScrollEl.scrollTop : 0;
           var added = tcPrepend(v, msgs);
           v.older = typeof body.older === "string" && body.older ? body.older : null;
           var again = false;
@@ -2049,7 +2225,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
           tcRenderOlder(v);
           tcRenderStatus(v);
           if (added && v.count === added) tcScrollBottom();
-          else if (added) window.scrollTo(0, yBefore + (doc.scrollHeight - heightBefore));
+          else if (added && tcScrollEl) tcScrollEl.scrollTop = yBefore + (tcScrollEl.scrollHeight - heightBefore);
         })
         .catch(function(err) {
           v.olderBusy = false;
@@ -2200,6 +2376,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         var text = liveFmtDur(now - t.startedAt);
         if (t.el.textContent !== text) t.el.textContent = text;
       });
+      if (v.turn.act && v.turn.act.live) tcActLabel(v.turn.act);
     }
 
     // ── Chats: messages ──
@@ -2229,30 +2406,79 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       return sep;
     }
 
-    function tcAppend(v, msgs) {
+    // Places items at the end of the chat, in order. An item is a message, a folded activity
+    // (both from a page) or an event of the follow. Returns how many messages were added.
+    function tcAppend(v, items) {
       if (!tcMsgsEl) return 0;
-      var frag = document.createDocumentFragment();
       var added = 0;
-      msgs.forEach(function(m) {
-        if (v.seen.has(m.id)) return;
-        v.seen.add(m.id);
-        var day = tcDayKey(m.ts);
-        if (day && day !== v.lastDay) {
-          var sep = tcDaySep(m.ts);
-          frag.appendChild(sep);
-          v.lastDay = day;
-          if (!v.firstDay) { v.firstDay = day; v.firstSep = sep; }
+      items.forEach(function(it) {
+        if (it.role === "activity") {
+          if (v.seen.has(it.id) || !it.activity) return;
+          v.seen.add(it.id);
+          var act = tcActNew(v, it.activity);
+          if (!tcMsgsEl.firstChild) v.headAct = act;
+          v.turn.act = act;
+          v.count += 1;
+          tcMsgsEl.appendChild(act.el);
+          return;
         }
-        frag.appendChild(tcRenderMsg(m));
+        var m = it.kind === "message" ? it.message : it.role ? it : null;
+        if (it.kind && it.kind !== "message") {
+          tcTurnEvent(v, it);
+          return;
+        }
+        if (!m || typeof m !== "object" || typeof m.id !== "string" || v.seen.has(m.id)) return;
+        v.seen.add(m.id);
+        var ts = liveNum(m.ts) || 0;
+        if (m.role === "bot") {
+          var last = v.turn.bubble;
+          if (last && it.group && it.group === last.group) {
+            // The next part of the same message.
+            last.msg = Object.assign({}, last.msg, {
+              text: [last.msg.text, m.text].filter(Boolean).join("\n\n"),
+              attachments: (last.msg.attachments || []).concat(m.attachments || []),
+              reaction: last.msg.reaction || m.reaction,
+            });
+            var joined = tcRenderMsg(last.msg);
+            tcMsgsEl.insertBefore(joined, last.el);
+            tcMsgsEl.removeChild(last.el);
+            last.el = joined;
+          } else {
+            tcDemote(v);
+            tcDay(v, m.ts);
+            v.turn.bubble = { el: tcRenderMsg(m), msg: m, group: it.group || null };
+            tcMsgsEl.appendChild(v.turn.bubble.el);
+            v.count += 1;
+          }
+          if (v.turn.act) {
+            v.turn.act.info.endedAt = ts || v.turn.act.info.endedAt;
+            tcActLabel(v.turn.act);
+          }
+        } else {
+          tcEndTurn(v);
+          tcDay(v, m.ts);
+          tcMsgsEl.appendChild(tcRenderMsg(m));
+          v.turn = { act: null, bubble: null, startedAt: ts };
+          v.count += 1;
+          if (m.role === "user" && ts > v.lastUserTs) v.lastUserTs = ts;
+          if (typeof m.webId === "string") v.webSeen.add(m.webId);
+        }
+        if (ts > v.lastTs) v.lastTs = ts;
         added += 1;
       });
-      if (added) {
-        v.count += added;
-        tcMsgsEl.appendChild(frag);
-      }
       return added;
     }
 
+    function tcDay(v, ts) {
+      var day = tcDayKey(ts);
+      if (!day || day === v.lastDay) return;
+      var sep = tcDaySep(ts);
+      tcMsgsEl.appendChild(sep);
+      v.lastDay = day;
+      if (!v.firstDay) { v.firstDay = day; v.firstSep = sep; }
+    }
+
+    // An older page goes on top.
     function tcPrepend(v, msgs) {
       if (!tcMsgsEl) return 0;
       var frag = document.createDocumentFragment();
@@ -2260,9 +2486,24 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       var pageFirstDay = null;
       var pageFirstSep = null;
       var pageLastDay = null;
-      msgs.forEach(function(m) {
+      var pageHeadAct = null;
+      var head = v.headAct;
+      msgs.forEach(function(m, i) {
         if (v.seen.has(m.id)) return;
         v.seen.add(m.id);
+        if (m.role === "activity") {
+          if (!m.activity) return;
+          if (head && i === msgs.length - 1) {
+            // The page boundary cut this turn in two: make it one line again.
+            tcActMerge(v, head, m.activity);
+          } else {
+            var act = tcActNew(v, m.activity);
+            if (!frag.firstChild) pageHeadAct = act;
+            frag.appendChild(act.el);
+          }
+          added += 1;
+          return;
+        }
         var day = tcDayKey(m.ts);
         if (day && day !== pageLastDay) {
           var sep = tcDaySep(m.ts);
@@ -2271,6 +2512,12 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
           if (!pageFirstDay) { pageFirstDay = day; pageFirstSep = sep; }
         }
         frag.appendChild(tcRenderMsg(m));
+        if (typeof m.webId === "string") v.webSeen.add(m.webId);
+        if (head && i === msgs.length - 1 && m.role !== "bot" && liveNum(m.ts)) {
+          // The prompt of the turn the previous page began in.
+          head.info.startedAt = m.ts;
+          tcActLabel(head);
+        }
         added += 1;
       });
       if (!added) return 0;
@@ -2281,9 +2528,446 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         v.firstDay = pageFirstDay;
         v.firstSep = pageFirstSep;
       }
+      if (frag.firstChild) v.headAct = pageHeadAct;
       v.count += added;
       tcMsgsEl.insertBefore(frag, tcMsgsEl.firstChild);
       return added;
+    }
+
+    // ── Chats: what the agent did (thinking, tools, subagents) ──
+    // One foldable block per turn, between the prompt and the reply. Its rows come from the Live
+    // view's renderer. A finished turn from the history loads them when it is first opened.
+
+    function tcActNew(v, info) {
+      var el = liveEl("div", "tc-act");
+      var sum = liveEl("button", "tc-act-sum");
+      sum.type = "button";
+      sum.setAttribute("aria-expanded", "false");
+      var label = liveEl("span", "tc-act-label");
+      sum.appendChild(label);
+      var body = liveEl("div", "tc-act-body");
+      body.hidden = true;
+      var note = liveEl("div", "tc-act-note");
+      note.hidden = true;
+      var past = liveEl("div", "live-events");
+      var now = liveEl("div", "live-events");
+      body.appendChild(note);
+      body.appendChild(past);
+      body.appendChild(now);
+      el.appendChild(sum);
+      el.appendChild(body);
+      var act = {
+        view: v, el: el, sum: sum, label: label, body: body, note: note, past: past, now: now,
+        info: {
+          from: liveNum(info.from), to: liveNum(info.to), steps: liveNum(info.steps) || 0, thought: info.thought === true,
+          notes: liveNum(info.notes) || 0, startedAt: liveNum(info.startedAt) || 0, endedAt: liveNum(info.endedAt) || 0,
+        },
+        open: false, byHand: false, live: false, loading: false, loaded: liveNum(info.from) === null, rows: 0,
+        d: { seen: new Set(), tools: new Map(), agentSlots: new Map(), lastMark: null, inline: true },
+      };
+      sum.addEventListener("click", function() {
+        act.byHand = true;
+        tcActOpen(act, !act.open);
+      });
+      tcActLabel(act);
+      return act;
+    }
+
+    // "thought, 12 steps, 1m 40s"
+    function tcActLabel(act) {
+      var i = act.info;
+      var parts = [];
+      if (act.live) parts.push("working…");
+      else if (i.thought) parts.push("thought");
+      if (i.steps) parts.push(i.steps + (i.steps === 1 ? " step" : " steps"));
+      if (!parts.length) parts.push(i.notes ? i.notes + (i.notes === 1 ? " note" : " notes") : "activity");
+      var end = act.live ? tcNow() : i.endedAt;
+      if (i.startedAt && end >= i.startedAt) parts.push(liveFmtDur(end - i.startedAt));
+      var text = parts.join(", ");
+      if (act.label.textContent !== text) act.label.textContent = text;
+      act.el.classList.toggle("tc-act-live", act.live);
+    }
+
+    function tcActOpen(act, open) {
+      act.open = open;
+      act.body.hidden = !open;
+      act.el.classList.toggle("tc-act-open", open);
+      act.sum.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open && !act.loaded) tcActLoad(act);
+    }
+
+    function tcActNote(act, text) {
+      act.note.textContent = text;
+      act.note.hidden = !text;
+    }
+
+    function tcActLoad(act) {
+      var v = act.view;
+      if (act.loading || v !== tcView || !v.session) return;
+      act.loading = true;
+      tcActNote(act, "Loading…");
+      var range = act.info.from + "-" + act.info.to;
+      fetch("/api/topics/activity?key=" + encodeURIComponent(v.key) + "&session=" + encodeURIComponent(v.session) + "&from=" + act.info.from + "&to=" + act.info.to)
+        .then(function(res) {
+          return res.json().catch(function() { return null; }).then(function(body) {
+            if (!res.ok || !body || body.ok !== true) throw new Error(body && typeof body.error === "string" ? body.error : "HTTP " + res.status);
+            return body;
+          });
+        })
+        .then(function(body) {
+          act.loading = false;
+          if (v !== tcView) return;
+          if (range !== act.info.from + "-" + act.info.to) { tcActLoad(act); return; } // grew meanwhile
+          var pin = tcNearBottom();
+          act.loaded = true;
+          act.past.textContent = "";
+          (Array.isArray(body.events) ? body.events : []).forEach(function(ev) { tcActRow(act, act.past, ev); });
+          tcActNote(act, body.cut === true ? "Long turn: only its last part is shown." : act.rows ? "" : "Nothing recorded.");
+          if (pin && act.live) tcScrollBottom();
+          else v.pinned = tcNearBottom(); // the rows pushed the end away: stay where it was opened
+        })
+        .catch(function(err) {
+          act.loading = false;
+          tcActNote(act, "Could not load this (" + liveErrText(err) + "). Close and open it to try again.");
+        });
+    }
+
+    function tcActMerge(v, act, older) {
+      var from = liveNum(older.from);
+      if (from === null) return;
+      act.info.from = from;
+      if (act.info.to === null) act.info.to = liveNum(older.to);
+      act.info.steps += liveNum(older.steps) || 0;
+      act.info.notes += liveNum(older.notes) || 0;
+      act.info.thought = act.info.thought || older.thought === true;
+      act.info.startedAt = liveNum(older.startedAt) || act.info.startedAt;
+      tcActLabel(act);
+      // What was loaded is only the newer part.
+      act.past.textContent = "";
+      act.d.seen = new Set();
+      act.loaded = false;
+      if (act.open) tcActLoad(act);
+    }
+
+    // One row of an activity block; false when there is nothing to show for the event.
+    function tcActRow(act, box, ev) {
+      if (!ev || typeof ev !== "object" || typeof ev.id !== "string" || act.d.seen.has(ev.id)) return false;
+      if (ev.kind === "message") {
+        // A text written along the way. The reply itself has its own bubble.
+        var m = ev.message;
+        if (!m || m.role !== "bot" || act.view.seen.has(m.id) && !act.demoting) return false;
+        ev = { id: ev.id, ts: m.ts, kind: "text", agent: null, text: liveStr(m.text) };
+      }
+      if (ev.kind === "thinking" && !liveStr(ev.text).trim()) return false;
+      act.d.seen.add(ev.id);
+      var row = liveRenderEvent(act.d, ev);
+      if (!row) return false;
+      box.appendChild(row);
+      act.rows += 1;
+      return true;
+    }
+
+    // The block of the turn at the end of the chat, created when it has something to hold.
+    function tcTurnAct(v) {
+      if (v.turn.act) return v.turn.act;
+      var act = tcActNew(v, { startedAt: v.turn.startedAt });
+      if (!tcMsgsEl.firstChild) v.headAct = act;
+      tcMsgsEl.insertBefore(act.el, v.turn.bubble ? v.turn.bubble.el : null);
+      v.turn.act = act;
+      return act;
+    }
+
+    // The turn went on after this text: it was a remark, not the reply.
+    function tcDemote(v) {
+      var bubble = v.turn.bubble;
+      if (!bubble) return;
+      var act = tcTurnAct(v);
+      v.turn.bubble = null;
+      if (bubble.el.parentNode) bubble.el.parentNode.removeChild(bubble.el);
+      act.demoting = true;
+      tcActRow(act, act.now, { id: "main:" + bubble.msg.id, kind: "message", message: bubble.msg });
+      act.demoting = false;
+      act.info.notes += 1;
+    }
+
+    function tcTurnEvent(v, ev) {
+      if (ev.kind === "thinking" && !liveStr(ev.text).trim()) return;
+      // A subagent may still be busy after the reply; the agent itself is not.
+      if (!ev.agent) tcDemote(v);
+      var act = tcTurnAct(v);
+      if (!tcActRow(act, act.now, ev)) return;
+      if (!ev.agent && ev.kind === "tool_use") act.info.steps += 1;
+      if (!ev.agent && ev.kind === "thinking") act.info.thought = true;
+      if (!v.turn.bubble && liveNum(ev.ts) && ev.ts > act.info.endedAt) act.info.endedAt = ev.ts;
+      tcActLabel(act);
+    }
+
+    function tcActLive(act, live) {
+      if (act.live === live) return;
+      act.live = live;
+      tcActLabel(act);
+      // Open while it runs, one line afterwards, unless the reader decided otherwise.
+      if (!act.byHand) tcActOpen(act, live);
+    }
+
+    function tcEndTurn(v) {
+      var act = v.turn.act;
+      if (!act) return;
+      tcActLive(act, false);
+      if (!act.rows && act.loaded && act.el.parentNode) {
+        // Only ever said "working…".
+        act.el.parentNode.removeChild(act.el);
+        if (v.headAct === act) v.headAct = null;
+        v.turn.act = null;
+      }
+    }
+
+    // Is the turn at the end of the chat the one being worked on? A run that started after its
+    // prompt is about the next message.
+    function tcSyncTurn(v) {
+      var started = v.runs.length ? Math.min.apply(null, v.runs.map(function(r) { return liveNum(r.startedAt) || 0; })) : null;
+      var live = started !== null && v.count > 0 && (v.turn.startedAt ? v.turn.startedAt >= started - 1000 : !v.turn.bubble);
+      if (live) tcActLive(tcTurnAct(v), true);
+      else tcEndTurn(v);
+    }
+
+    // ── Chats: writing ──
+    // A message goes through the outbox: it is shown at once, survives a reload, and leaves the
+    // outbox when the transcript (or the bot's answer to a command) shows it, or by hand.
+
+    function tcSetFormError(msg) {
+      if (!tcFormError) return;
+      tcFormError.textContent = msg;
+      tcFormError.hidden = !msg;
+    }
+
+    function tcSizeInput() {
+      if (!tcInput) return;
+      // Measuring shrinks the box for a moment, which makes the browser move the chat above it.
+      var top = tcScrollEl ? tcScrollEl.scrollTop : 0;
+      tcInput.style.height = "auto";
+      tcInput.style.height = Math.min(tcInput.scrollHeight, 200) + "px";
+      if (tcScrollEl && tcScrollEl.scrollTop !== top) tcScrollEl.scrollTop = top;
+    }
+
+    function tcLoadDraft(key) {
+      if (!tcInput) return;
+      var drafts = tcStoreGet("drafts") || {};
+      tcInput.value = Object.hasOwn(drafts, key) ? liveStr(drafts[key]) : "";
+      tcSizeInput();
+    }
+
+    function tcSaveDraft(key, text) {
+      var drafts = new Map(Object.entries(tcStoreGet("drafts") || {}));
+      if (text) drafts.set(key, text);
+      else drafts.delete(key);
+      tcStoreSet("drafts", Object.fromEntries(drafts));
+    }
+
+    function tcOutboxAll() {
+      var box = tcStoreGet("outbox");
+      var items = box && Array.isArray(box.items) ? box.items : [];
+      return items.filter(function(m) { return m && typeof m.id === "string" && typeof m.key === "string" && typeof m.text === "string"; });
+    }
+
+    function tcOutboxOf(key) {
+      return tcOutboxAll().filter(function(m) { return m.key === key; });
+    }
+
+    // Change one message (null removes it). A message that is not there is only added with add.
+    function tcOutboxPut(id, patch, add) {
+      var items = tcOutboxAll();
+      var at = items.findIndex(function(m) { return m.id === id; });
+      if (at === -1) {
+        if (!add || !patch) return;
+        items.push(patch);
+      } else if (patch) items[at] = Object.assign(items[at], patch);
+      else items.splice(at, 1);
+      tcStoreSet("outbox", { items: items });
+    }
+
+    // crypto.randomUUID only exists on https and localhost.
+    function tcNewId() {
+      if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+      var b = window.crypto.getRandomValues(new Uint8Array(16));
+      b[6] = (b[6] & 15) | 64;
+      b[8] = (b[8] & 63) | 128;
+      var hex = Array.from(b, function(x) { return (x + 256).toString(16).slice(1); }).join("");
+      return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+    }
+
+    function tcSubmit() {
+      var v = tcView;
+      if (!v || !tcInput || !v.canSend) return;
+      var text = tcInput.value.trim();
+      if (!text) return;
+      if (text.length > TC_MAX_CHARS) {
+        tcSetFormError("Too long: " + text.length + " characters, at most " + TC_MAX_CHARS + " fit in one message.");
+        return;
+      }
+      var item = { id: tcNewId(), key: v.key, text: text, at: Date.now(), state: "sending" };
+      tcOutboxPut(item.id, item, true);
+      // Emptied in the same step, so a second Enter or click has nothing left to send.
+      tcInput.value = "";
+      tcSaveDraft(v.key, "");
+      tcSetFormError("");
+      tcSizeInput();
+      tcPost(item);
+      tcRenderOutbox(v, v.sends || []);
+      tcScrollBottom();
+    }
+
+    var tcPosting = new Set();
+
+    function tcPost(item) {
+      if (tcPosting.has(item.id)) return;
+      tcPosting.add(item.id);
+      fetch("/api/topics/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: item.key, id: item.id, text: item.text }),
+      })
+        .then(function(res) {
+          return res.json().catch(function() { return null; }).then(function(body) {
+            if (body && body.send && typeof body.send === "object") tcTakeState(item.id, body.send);
+            else if (body && typeof body.error === "string") tcOutboxPut(item.id, { state: "failed", error: res.status === 401 ? "This page is no longer signed in." : body.error, unsure: false });
+            else throw new Error("HTTP " + res.status);
+          });
+        })
+        .catch(function(err) {
+          // It may or may not have arrived: trying again reuses the id, which the server recognises.
+          tcOutboxPut(item.id, { state: "failed", error: "No answer from the server (" + liveErrText(err) + ").", unsure: true });
+        })
+        .then(function() {
+          tcPosting.delete(item.id);
+          var v = tcView;
+          if (!v || v.key !== item.key) return;
+          tcRenderOutbox(v, v.sends || []);
+          if (!v.busy) tcSchedulePoll(v, 0);
+        });
+    }
+
+    function tcTakeState(id, send) {
+      tcOutboxPut(id, { state: liveStr(send.state), error: liveStr(send.error), accepted: send.accepted === true, unsure: false });
+    }
+
+    function tcRetry(item) {
+      var next = { id: item.unsure ? item.id : tcNewId(), key: item.key, text: item.text, at: Date.now(), state: "sending" };
+      tcOutboxPut(item.id, null);
+      tcOutboxPut(next.id, next, true);
+      tcPost(next);
+      if (tcView) tcRenderOutbox(tcView, tcView.sends || []);
+    }
+
+    // Back into the message box, below whatever is being typed there.
+    function tcEditAgain(item) {
+      if (!tcView || tcView.key !== item.key || !tcInput) return;
+      tcOutboxPut(item.id, null);
+      tcInput.value = tcInput.value.trim() ? tcInput.value.replace(/\s+$/, "") + "\n" + item.text : item.text;
+      tcSaveDraft(item.key, tcInput.value);
+      tcSizeInput();
+      tcRenderOutbox(tcView, tcView.sends || []);
+      tcInput.focus();
+    }
+
+    // Reconcile the outbox with what the server and the transcript know. Returns how many
+    // messages this added to the chat.
+    function tcSyncSends(v, sends, fresh) {
+      sends = sends.filter(function(m) { return m && typeof m === "object" && typeof m.id === "string"; });
+      v.sends = sends;
+      var known = new Map(sends.map(function(m) { return [m.id, m]; }));
+      var added = 0;
+      sends.forEach(function(m) {
+        if (v.settled.has(m.id)) return;
+        var seen = v.webSeen.has(m.id);
+        var at = liveNum(m.createdAt) || 0;
+        if (m.state === "failed" && seen) {
+          // The message is in the chat; only what went wrong is missing.
+          v.settled.add(m.id);
+          if (at >= v.lastUserTs - 60000) added += tcSettle(v, null, [liveStr(m.error) || "This turn failed."], true);
+          return;
+        }
+        if (m.state !== "done" || seen) return;
+        var notices = Array.isArray(m.notices) ? m.notices.filter(function(t) { return typeof t === "string" && t; }) : [];
+        if (!notices.length) {
+          // Handled, but not in this transcript (yet). Something newer in it means the message
+          // belongs further up or to an earlier session (/reset): then it is not shown again.
+          if (!v.session) return;
+          if (at <= v.lastTs) {
+            v.settled.add(m.id);
+            tcOutboxPut(m.id, null);
+            return;
+          }
+          // If it stays that way, show what is known.
+          var polls = (v.doneSeen.get(m.id) || 0) + 1;
+          v.doneSeen.set(m.id, polls);
+          if (polls < 3) return;
+          if (liveStr(m.reply)) notices = [m.reply];
+        }
+        v.settled.add(m.id);
+        tcOutboxPut(m.id, null);
+        if (!fresh || at > v.lastTs) added += tcSettle(v, { text: m.text, ts: at }, notices, false);
+      });
+      tcOutboxOf(v.key).forEach(function(m) {
+        if (v.webSeen.has(m.id) || v.settled.has(m.id)) { tcOutboxPut(m.id, null); return; }
+        if (known.has(m.id)) { tcTakeState(m.id, known.get(m.id)); return; }
+        if (m.state === "failed" || m.state === "busy" || tcPosting.has(m.id)) return;
+        if (m.state === "done") tcOutboxPut(m.id, null);
+        else if (Date.now() - m.at > TC_LOST_MS) {
+          tcOutboxPut(m.id, { state: "failed", error: "The server no longer knows this message. Check the chat before sending it again.", unsure: true });
+        }
+      });
+      tcRenderOutbox(v, sends);
+      return added;
+    }
+
+    // A command and the bot's answer are not in the agent's transcript: they join the chat here.
+    function tcSettle(v, asked, answers, isError) {
+      if (!tcMsgsEl) return 0;
+      if (asked) tcMsgsEl.appendChild(tcRenderMsg({ role: "user", text: liveStr(asked.text), ts: asked.ts }));
+      answers.forEach(function(t) {
+        var row = tcRenderMsg({ role: "bot", text: t, ts: asked ? asked.ts : 0 });
+        row.classList.add(isError ? "tc-msg-error" : "tc-msg-notice");
+        tcMsgsEl.appendChild(row);
+      });
+      v.count += answers.length + (asked ? 1 : 0);
+      return answers.length || 1;
+    }
+
+    function tcRenderOutbox(v, sends) {
+      if (!tcOutboxEl) return;
+      var mine = tcOutboxOf(v.key);
+      var ids = new Set(mine.map(function(m) { return m.id; }));
+      // Sent from another tab, or before this browser forgot about it.
+      var list = mine.concat(sends.filter(function(m) {
+        return !ids.has(m.id) && !v.webSeen.has(m.id) && (m.state === "sending" || m.state === "queued" || m.state === "working");
+      }).map(function(m) { return { id: m.id, key: v.key, text: liveStr(m.text), at: liveNum(m.createdAt) || 0, state: m.state }; }))
+        .filter(function(m) { return !v.webSeen.has(m.id) && !v.settled.has(m.id); });
+      var sig = JSON.stringify(list);
+      if (sig === v.outSig) return;
+      v.outSig = sig;
+      tcOutboxEl.textContent = "";
+      tcOutboxEl.hidden = !list.length;
+      list.forEach(function(m) {
+        var row = tcRenderMsg({ role: "user", text: m.text, ts: m.at });
+        row.classList.add("tc-msg-out");
+        var bad = m.state === "failed" || m.state === "busy";
+        row.classList.toggle("tc-msg-unsent", bad);
+        var line = liveEl("div", "tc-out-state");
+        var words = { sending: "sending…", queued: "queued", working: "working…", done: "sent" };
+        line.appendChild(liveEl("span", "tc-out-text", bad ? (m.unsure || m.accepted ? "" : "Not sent. ") + (m.error || "") : words[m.state] || m.state));
+        if (bad) {
+          [["Try again", function() { tcRetry(m); }], ["Edit", function() { tcEditAgain(m); }], ["Discard", function() { tcOutboxPut(m.id, null); tcRenderOutbox(v, v.sends || []); }]].forEach(function(b) {
+            var btn = liveEl("button", "tc-out-btn", b[0]);
+            btn.type = "button";
+            btn.addEventListener("click", b[1]);
+            line.appendChild(btn);
+          });
+        }
+        row.appendChild(line);
+        tcOutboxEl.appendChild(row);
+      });
+      if (list.length && tcStatusEl) tcRenderStatus(v);
     }
 
     function tcFmtTime(ts) {
@@ -2415,8 +3099,16 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
 
     // ── Chats: scrolling and wiring ──
 
+    function tcNearBottom() {
+      return !tcScrollEl || tcScrollEl.scrollHeight - tcScrollEl.scrollTop - tcScrollEl.clientHeight <= LIVE_PIN_PX;
+    }
+
     function tcScrollBottom() {
-      window.scrollTo(0, document.documentElement.scrollHeight);
+      if (tcScrollEl) tcScrollEl.scrollTop = tcScrollEl.scrollHeight;
+      if (tcView) {
+        tcView.pinned = true;
+        if (tcScrollEl) tcView.scrollY = tcScrollEl.scrollTop;
+      }
       tcShowNewBtn(false);
     }
 
@@ -2426,9 +3118,84 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
 
     if (tcNewBtn) tcNewBtn.addEventListener("click", tcScrollBottom);
 
-    window.addEventListener("scroll", function() {
-      if (tcView && tcNewBtn && !tcNewBtn.hidden && liveNearBottom()) tcShowNewBtn(false);
-    }, { passive: true });
+    var tcScrollSize = "";
+    // Remembered while visible: a hidden element reports (and later restarts at) zero.
+    if (tcScrollEl) {
+      tcScrollEl.addEventListener("scroll", function() {
+        if (!tcView || !tcShown || !tcScrollEl.clientHeight) return;
+        // Only scrolling up lets go of the bottom. A resize moves the text under the reader too,
+        // and its scroll event comes before the ResizeObserver below puts things right.
+        var size = tcScrollEl.clientWidth + "x" + tcScrollEl.clientHeight;
+        var resized = size !== tcScrollSize;
+        tcScrollSize = size;
+        tcView.pinned = tcNearBottom() || (tcView.pinned && (resized || tcScrollEl.scrollTop >= tcView.scrollY));
+        tcView.scrollY = tcScrollEl.scrollTop;
+        if (tcNewBtn && !tcNewBtn.hidden && tcView.pinned) tcShowNewBtn(false);
+      }, { passive: true });
+    }
+    // Unfolding something at the end: its start is what the reader wants to see.
+    if (tcMsgsEl) {
+      tcMsgsEl.addEventListener("click", function() {
+        setTimeout(function() { if (tcView && tcShown) tcView.pinned = tcNearBottom(); }, 0);
+      });
+    }
+    if (tcListView) {
+      tcListView.addEventListener("scroll", function() {
+        if (tcShown && tcListView.clientHeight) tcList.scrollY = tcListView.scrollTop;
+      }, { passive: true });
+    }
+    // The composer grows, a phone's keyboard opens: a reader at the bottom stays there.
+    if (tcScrollEl && window.ResizeObserver) {
+      new ResizeObserver(function() {
+        tcScrollSize = tcScrollEl.clientWidth + "x" + tcScrollEl.clientHeight;
+        if (tcView && tcView.pinned && tcShown) tcScrollBottom();
+      }).observe(tcScrollEl);
+    }
+
+    if (tcWideQuery && tcWideQuery.addEventListener) {
+      tcWideQuery.addEventListener("change", function() {
+        if (!tcShown) return;
+        tcLayout();
+        if (tcView && tcView.pinned) tcScrollBottom();
+      });
+    }
+
+    // iOS lays its keyboard over the page instead of shrinking it.
+    if (window.visualViewport && window.visualViewport.addEventListener) {
+      window.visualViewport.addEventListener("resize", function() {
+        var vv = window.visualViewport;
+        if (vv.scale && vv.scale > 1.01) return; // zoomed in, not covered
+        document.documentElement.style.setProperty("--tc-vh", Math.round(vv.height) + "px");
+        if (tcShown) window.scrollTo(0, 0);
+      });
+    }
+
+    // Another tab read something or sent something.
+    window.addEventListener("storage", function(e) {
+      if (!tcShown || !e.key || e.key.indexOf("claudeclaw.chat.") !== 0) return;
+      tcRenderMarks();
+    });
+
+    if (tcForm) {
+      tcForm.addEventListener("submit", function(e) {
+        e.preventDefault();
+        tcSubmit();
+      });
+    }
+    if (tcInput) {
+      tcInput.addEventListener("input", function() {
+        tcSizeInput();
+        tcSetFormError("");
+        if (tcView) tcSaveDraft(tcView.key, tcInput.value);
+      });
+      tcInput.addEventListener("keydown", function(e) {
+        // A touch keyboard has no Shift+Enter: there Enter stays a new line.
+        if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+        if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) return;
+        e.preventDefault();
+        tcSubmit();
+      });
+    }
 
     if (chatPanel) {
       chatPanel.addEventListener("click", function(e) {
@@ -2436,7 +3203,8 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         if (!link) return;
         var plain = !e.metaKey && !e.ctrlKey && !e.shiftKey;
         if (link.classList.contains("tc-row")) {
-          tcInAppNav = true;
+          tcInAppNav = tcCurrent === "list";
+          tcFocusNext = e.detail > 0 && !!window.matchMedia && window.matchMedia("(pointer: fine)").matches;
         } else if (link.classList.contains("tc-job") || link.id === "chat-topic-run") {
           // Live's own Back then steps back in history, i.e. to this topic.
           liveInAppNav = true;
@@ -2458,7 +3226,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         if (tcView) { clearTimeout(tcView.timer); tcView.timer = null; }
         return;
       }
-      if (tcCurrent === "list" && !tcList.busy) tcScheduleList(0);
+      if (!tcList.busy) tcScheduleList(0);
       if (tcView && !tcView.busy) tcSchedulePoll(tcView, 0);
     });
 
@@ -3133,6 +3901,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
           row.classList.add("live-ev-thinking");
           if (agent) row.appendChild(liveHead(agent, "", "", 0));
           var think = liveEl("details", "live-fold");
+          if (d.inline) think.open = true;
           var thinkSum = liveEl("summary", "live-fold-sum");
           thinkSum.appendChild(liveEl("span", "live-ev-label", "Thinking"));
           var thinkTime = liveTimeEl(ev.ts);
@@ -3161,8 +3930,19 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         if (isError) row.classList.add("live-ev-error");
         var forTool = liveStr(ev.toolUseId) ? d.tools.get(ev.toolUseId) : "";
         var resLabel = "↳ " + (isError ? "error" : "result") + (forTool ? " · " + forTool : "");
-        row.appendChild(liveHead(agent, resLabel, isError ? "live-ev-label-error" : "", ev.ts));
-        if (text) row.appendChild(liveCollapsible(text, "live-pre-result"));
+        if (d.inline && text) {
+          // In a chat the results are one line each until somebody wants to see them.
+          if (agent) row.appendChild(liveHead(agent, "", "", 0));
+          var res = liveEl("details", "live-fold live-fold-result");
+          var resSum = liveEl("summary", "live-fold-sum");
+          resSum.appendChild(liveEl("span", "live-ev-label" + (isError ? " live-ev-label-error" : ""), resLabel));
+          resSum.appendChild(liveEl("span", "live-tool-summary", (text.split("\n").find(function(l) { return l.trim(); }) || "").trim().slice(0, 200)));
+          res.appendChild(resSum);
+          res.appendChild(liveEl("pre", "live-pre live-pre-result", text));
+          row.appendChild(res);
+        } else row.appendChild(liveHead(agent, resLabel, isError ? "live-ev-label-error" : "", ev.ts));
+        if (d.inline && text) { /* shown above */ }
+        else if (text) row.appendChild(liveCollapsible(text, "live-pre-result"));
         else row.appendChild(liveEl("div", "live-quiet", "(no output)"));
         if (ev.truncated === true) {
           var full = liveNum(ev.fullLength);

@@ -73,6 +73,7 @@ export class FakeElement extends FakeNode {
   type = "";
   scrollTop = 0;
   scrollHeight = 0;
+  clientHeight = 0;
   attributes = new Map<string, string>();
   dataset: Record<string, string> = {};
   style: Record<string, any> = { setProperty() {} };
@@ -339,12 +340,22 @@ export interface PageHarness {
   flush(): Promise<void>;
   $(id: string): FakeElement;
   scrolls: number[];
+  /** The page's localStorage; pass it to a second loadPage() to simulate a reload. */
+  local: Map<string, string>;
+  /** Fires a window event (e.g. "storage"). */
+  fire(type: string, extra?: Record<string, unknown>): void;
 }
 
-export type FakeRoute = (url: URL, call: FakeFetchCall) => { status?: number; body: unknown } | undefined;
+export interface PageOptions {
+  /** Media queries that match, by substring (e.g. "min-width: 900px"). */
+  media?: string[];
+  local?: Map<string, string>;
+}
+
+export type FakeRoute = (url: URL, call: FakeFetchCall) => { status?: number; body?: unknown; networkError?: boolean } | undefined;
 
 /** Executes the page's inline script against the fake DOM. `route` answers its fetches. */
-export async function loadPage(html: string, route: FakeRoute, startHash = ""): Promise<PageHarness> {
+export async function loadPage(html: string, route: FakeRoute, startHash = "", opts: PageOptions = {}): Promise<PageHarness> {
   const doc = buildDocument(html);
   const script = html.slice(html.lastIndexOf("<script>") + "<script>".length, html.lastIndexOf("</script>"));
   const calls: FakeFetchCall[] = [];
@@ -354,8 +365,8 @@ export async function loadPage(html: string, route: FakeRoute, startHash = ""): 
   let timerId = 0;
   const stack: string[] = [startHash];
 
-  const fire = (type: string) => {
-    for (const fn of windowListeners.get(type) ?? []) fn({ type });
+  const fire = (type: string, extra: Record<string, unknown> = {}) => {
+    for (const fn of windowListeners.get(type) ?? []) fn({ type, ...extra });
   };
   const location = {
     pathname: "/",
@@ -385,17 +396,18 @@ export async function loadPage(html: string, route: FakeRoute, startHash = ""): 
       fire("hashchange");
     },
   };
-  const storage = () => {
-    const m = new Map<string, string>();
+  const storage = (m = new Map<string, string>()) => {
     return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, String(v)), removeItem: (k: string) => void m.delete(k) };
   };
+  const local = opts.local ?? new Map<string, string>();
   const sessionStorage = storage();
   sessionStorage.setItem("__claw_tok", "test-token");
   const fetchFn = (input: any, init?: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? input);
     const call = { url, init };
     calls.push(call);
-    const answer = route(new URL(url, "http://test.local"), call) ?? { status: 404, body: { ok: false, error: "not found" } };
+    const answer: any = route(new URL(url, "http://test.local"), call) ?? { status: 404, body: { ok: false, error: "not found" } };
+    if (answer.networkError) return Promise.reject(new TypeError("Failed to fetch"));
     const status = answer.status ?? 200;
     return Promise.resolve({ ok: status >= 200 && status < 300, status, json: () => Promise.resolve(answer.body), text: () => Promise.resolve(JSON.stringify(answer.body)), body: null });
   };
@@ -404,14 +416,15 @@ export async function loadPage(html: string, route: FakeRoute, startHash = ""): 
     location,
     history,
     sessionStorage,
-    localStorage: storage(),
+    localStorage: storage(local),
+    crypto: globalThis.crypto,
     innerHeight: 844,
     scrollY: 0,
     scrollTo(_x: number, y: number) {
       win.scrollY = y;
       scrolls.push(y);
     },
-    matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+    matchMedia: (q: string) => ({ matches: (opts.media ?? []).some((m) => q.includes(m)), addEventListener() {}, addListener() {} }),
     requestAnimationFrame: () => 0,
     cancelAnimationFrame() {},
     addEventListener(type: string, fn: Listener) {
@@ -466,6 +479,8 @@ export async function loadPage(html: string, route: FakeRoute, startHash = ""): 
     calls,
     location,
     scrolls,
+    local,
+    fire,
     flush,
     async go(hash: string) {
       location.hash = hash;

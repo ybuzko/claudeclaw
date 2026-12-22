@@ -35,4 +35,6 @@ export interface StartWebUiOptions {
     onUnblock: () => void,
     onAgentEvent: (ev: import("../runner").AgentStreamEvent) => void
   ) => Promise<void>;
+  /** Delivers a message written on the page to a Telegram topic. Absent: topics are read-only. */
+  onTopicMessage?: import("./services/topicSend").DeliverMessage;
 }

@@ -15,13 +15,20 @@ export async function getOrCreateWebToken(): Promise<string> {
   return token;
 }
 
+function headerToken(req: Request): string | undefined {
+  return (req.headers.get("authorization") ?? "").match(/^Bearer\s+(.+)$/i)?.[1];
+}
+
 export function checkToken(req: Request, expected: string): boolean {
-  const auth = req.headers.get("authorization") ?? "";
-  const m = auth.match(/^Bearer\s+(.+)$/i);
-  const provided =
-    m?.[1] ??
-    new URL(req.url).searchParams.get("token") ??
-    "";
+  return matches(headerToken(req) ?? new URL(req.url).searchParams.get("token") ?? "", expected);
+}
+
+/** Like checkToken, but a token in the URL does not count. */
+export function checkHeaderToken(req: Request, expected: string): boolean {
+  return matches(headerToken(req) ?? "", expected);
+}
+
+function matches(provided: string, expected: string): boolean {
   if (!provided) return false;
   // Compare byte lengths (not JS character lengths) so non-ASCII input never causes timingSafeEqual to throw.
   const providedBuf = Buffer.from(provided);

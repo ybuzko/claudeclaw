@@ -1,6 +1,6 @@
 import { htmlPage } from "./page/html";
 import { clampInt, json } from "./http";
-import { checkToken } from "./auth";
+import { checkHeaderToken, checkToken } from "./auth";
 import type { StartWebUiOptions, WebServerHandle } from "./types";
 import { buildState, buildTechnicalInfo, sanitizeSettings } from "./services/state";
 import { readHeartbeatSettings, updateHeartbeatSettings } from "./services/settings";
@@ -13,11 +13,19 @@ import { peekSession } from "../sessions";
 import { peekThreadSession } from "../sessionManager";
 import { handleInject, parseInjectBody } from "./services/inject";
 import { buildLiveList, readLiveTranscript } from "./services/live";
-import { listTopics, readTopicMessages } from "./services/topics";
+import { findSendTarget, listTopics, readTopicActivity, readTopicMessages } from "./services/topics";
+import { sendToTopic } from "./services/topicSend";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 
+/** Largest accepted body of a message to a topic: the text limit in any encoding, and some JSON around it. */
+const MAX_SEND_BODY_BYTES = 64 * 1024;
+
 export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
+  const topicsWritable = (): boolean => {
+    const { telegram } = opts.getSnapshot().settings;
+    return !!opts.onTopicMessage && !!telegram?.token && (telegram.allowedUserIds?.length ?? 0) > 0;
+  };
   const server = Bun.serve({
     hostname: opts.host,
     port: opts.port,
@@ -266,7 +274,7 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
         }
       }
 
-      // Chats view (read-only). Both routes sit behind the /api/* token check above.
+      // Chats view. All its routes sit behind the /api/* token check above.
       if (url.pathname === "/api/topics" && req.method === "GET") {
         try {
           return json(await listTopics({ discordChannelNames: opts.getSnapshot().settings.discord?.channelNames }));
@@ -281,15 +289,55 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
             url.searchParams.get("key"),
             {
               before: url.searchParams.get("before"),
+              after: url.searchParams.get("after"),
               session: url.searchParams.get("session"),
               limit: url.searchParams.get("limit"),
             },
-            { discordChannelNames: opts.getSnapshot().settings.discord?.channelNames },
+            { discordChannelNames: opts.getSnapshot().settings.discord?.channelNames, sendEnabled: topicsWritable() },
           );
           return json(result.body, result.status);
         } catch {
           // Never echo internals (paths) back to the client.
           return json({ ok: false, error: "topic read failed" }, 500);
+        }
+      }
+
+      if (url.pathname === "/api/topics/activity" && req.method === "GET") {
+        try {
+          const result = await readTopicActivity(url.searchParams.get("key"), {
+            session: url.searchParams.get("session"),
+            from: url.searchParams.get("from"),
+            to: url.searchParams.get("to"),
+          });
+          return json(result.body, result.status);
+        } catch {
+          return json({ ok: false, error: "activity read failed" }, 500);
+        }
+      }
+
+      // Starts an agent run with full access, so it is stricter than the rest: the token only
+      // counts in the Authorization header (a link or a form cannot set it), and the body has to
+      // be JSON (which a cross-site page cannot send without a preflight nobody answers).
+      if (url.pathname === "/api/topics/send" && req.method === "POST") {
+        if (!checkHeaderToken(req, opts.token)) return json({ ok: false, error: "unauthorized" }, 401);
+        const site = req.headers.get("sec-fetch-site");
+        if (site && site !== "same-origin" && site !== "none") return json({ ok: false, error: "cross-site request" }, 403);
+        if (!/^application\/json\s*(?:;|$)/i.test(req.headers.get("content-type") ?? "")) {
+          return json({ ok: false, error: "expected application/json" }, 415);
+        }
+        let body: unknown;
+        try {
+          const raw = await req.text();
+          if (Buffer.byteLength(raw) > MAX_SEND_BODY_BYTES) return json({ ok: false, error: "message is too long" }, 413);
+          body = JSON.parse(raw);
+        } catch {
+          return json({ ok: false, error: "invalid JSON" }, 400);
+        }
+        try {
+          const result = await sendToTopic(body, { enabled: topicsWritable(), findTarget: findSendTarget, deliver: opts.onTopicMessage });
+          return json(result.body, result.status);
+        } catch {
+          return json({ ok: false, error: "sending failed" }, 500);
         }
       }
 
