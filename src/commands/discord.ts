@@ -1,6 +1,6 @@
 import { ensureProjectClaudeMd, run, runUserMessage, compactCurrentSession, compactCurrentThreadSession, agentDirKey } from "../runner";
 import { formatContextReport } from "../contextWindow";
-import { wrapUntrusted } from "../prompt-safety";
+import { MAX_USER_TEXT_CHARS, tooLongNotice, wrapUntrusted } from "../prompt-safety";
 import { isAllowed, isDiscordAuthorized } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
 import { loadPendingResume } from "../pending-resume";
@@ -858,6 +858,12 @@ async function handleMessageCreate(token: string, message: DiscordMessage, skipC
     return;
   }
 
+  // Refused whole rather than cut. No "send a file" advice: attached text is shortened here.
+  if (cleanContent.length > MAX_USER_TEXT_CHARS) {
+    await sendMessage(config.token, channelId, tooLongNotice(cleanContent.length, "Please send it in shorter messages."));
+    return;
+  }
+
   // Typing indicator loop (Discord typing lasts 10s, fire every 8s)
   const typingInterval = setInterval(() => sendTyping(config.token, channelId), 8000);
   let streamCb: DiscordStreamCallbacks | undefined;
@@ -998,9 +1004,9 @@ async function handleMessageCreate(token: string, message: DiscordMessage, skipC
       const args = cleanContent.trim().slice(command!.length).trim();
       promptParts.push(`<command-name>${command}</command-name>`);
       promptParts.push(skillContext);
-      if (args) promptParts.push(`User arguments: ${wrapUntrusted("skill-arguments", args)}`);
+      if (args) promptParts.push(`User arguments: ${wrapUntrusted("skill-arguments", args, MAX_USER_TEXT_CHARS)}`);
     } else if (cleanContent.trim()) {
-      promptParts.push(`Message: ${wrapUntrusted("user-message", cleanContent)}`);
+      promptParts.push(`Message: ${wrapUntrusted("user-message", cleanContent, MAX_USER_TEXT_CHARS)}`);
     }
     if (imagePath) {
       promptParts.push(`Image path: ${imagePath}`);

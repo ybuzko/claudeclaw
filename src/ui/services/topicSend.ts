@@ -6,6 +6,8 @@
  * `deliverWebMessage` from src/commands/telegram.ts, i.e. the Telegram message handler itself.
  */
 
+import { MAX_USER_TEXT_CHARS } from "../../prompt-safety";
+
 export type SendState = "sending" | "queued" | "working" | "done" | "busy" | "failed";
 
 export interface TopicSend {
@@ -50,8 +52,8 @@ export type SendResult =
   | { status: 200 | 202 | 409 | 502; body: { ok: boolean; duplicate?: boolean; error?: string; send: TopicSend } }
   | { status: 400 | 404 | 409 | 503; body: { ok: false; error: string } };
 
-/** The Telegram handler passes at most this much of a message on to the agent. */
-export const MAX_SEND_CHARS = 8000;
+/** The Telegram handler refuses a longer message. */
+export const MAX_SEND_CHARS = MAX_USER_TEXT_CHARS;
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** How long a request waits for the message to be taken or refused before it answers "sending". */
 const SETTLE_MS = 15_000;
@@ -114,7 +116,7 @@ export async function sendToTopic(body: unknown, deps: SendDeps, settleMs = SETT
   if (typeof b.text !== "string" || !b.text.trim()) return { status: 400, body: { ok: false, error: "message is empty" } };
   const text = b.text.replace(/\r\n?/g, "\n").trim();
   if (text.length > MAX_SEND_CHARS) {
-    return { status: 400, body: { ok: false, error: `message is too long (${text.length} characters, at most ${MAX_SEND_CHARS})` } };
+    return { status: 400, body: { ok: false, error: `message is too long (${text.length} characters, at most ${MAX_SEND_CHARS}). Send the text as a file in Telegram instead.` } };
   }
   if (!deps.enabled || !deps.deliver) return { status: 503, body: { ok: false, error: "Telegram is not configured" } };
   const target = await deps.findTarget(b.key);
