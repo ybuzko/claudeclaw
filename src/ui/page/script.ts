@@ -2122,7 +2122,6 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       v.lastTs = 0;
       v.lastUserTs = 0;
       v.webSeen = new Set();
-      v.settled = new Set();
       v.doneSeen = new Map();
       v.session = typeof body.session === "string" ? body.session : null;
       v.older = typeof body.older === "string" && body.older ? body.older : null;
@@ -2891,7 +2890,15 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         if (m.state !== "done" || seen) return;
         var notices = Array.isArray(m.notices) ? m.notices.filter(function(t) { return typeof t === "string" && t; }) : [];
         if (!notices.length) {
-          // Handled, but not in this transcript (yet). If it stays that way, show what is known.
+          // Handled, but not in this transcript (yet). Something newer in it means the message
+          // belongs further up or to an earlier session (/reset): then it is not shown again.
+          if (!v.session) return;
+          if (at <= v.lastTs) {
+            v.settled.add(m.id);
+            tcOutboxPut(m.id, null);
+            return;
+          }
+          // If it stays that way, show what is known.
           var polls = (v.doneSeen.get(m.id) || 0) + 1;
           v.doneSeen.set(m.id, polls);
           if (polls < 3) return;

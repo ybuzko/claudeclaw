@@ -37,7 +37,7 @@ function server() {
     older: null as string | null,
     olderPage: [] as any[],
     detail: [] as any[],
-    session: SESSION,
+    session: SESSION as string | null,
     canSend: true,
     reset: false,
     onSend: (body: any): any => ({ status: 202, body: { ok: true, send: { id: body.id, state: "queued", text: body.text, createdAt: NOW, notices: [] } } }),
@@ -53,14 +53,14 @@ function server() {
     }
     if (url.pathname === "/api/topics/activity") return { body: { ok: true, session: s.session, events: s.detail, cut: false } };
     if (url.pathname === "/api/topics/messages") {
-      const base = { ok: true, now: s.now, key: url.searchParams.get("key"), title: "T", subtitle: "s", kind: "telegram-topic", session: s.session, runs: s.runs, longjobs: { running: [], finished: [] }, busy: s.runs.length > 0, canSend: s.canSend, sends: s.sends, cursor: { m: 1 } };
+      const base = { ok: true, now: s.now, key: url.searchParams.get("key"), title: "T", subtitle: "s", kind: "telegram-topic", session: s.session, runs: s.runs, longjobs: { running: [], finished: [] }, busy: s.runs.length > 0, canSend: s.canSend, sends: s.sends, cursor: s.session ? { m: 1 } : null };
       if (url.searchParams.get("before")) return { body: { ...base, messages: s.olderPage, older: null } };
       if (url.searchParams.get("after") && !s.reset) {
         const events = s.events;
         s.events = [];
         return { body: { ...base, events } };
       }
-      return { body: { ...base, messages: s.messages, older: s.older, ...(s.reset ? { reset: true } : {}) } };
+      return { body: { ...base, messages: s.messages, older: s.older, ...(s.reset && url.searchParams.get("session") ? { reset: true } : {}) } };
     }
     if (url.pathname === "/api/live") return { body: { ok: true, now: NOW, runs: [], longjobs: { available: true, running: [], finished: [] } } };
     return { body: {} };
@@ -406,6 +406,37 @@ describe("message box", () => {
     await h.runTimers();
     expect(bubbles(h)).toEqual(["hi", "/status", "All good"]);
     expect(outbox(h).length).toBe(0);
+  });
+
+  test("after /reset the old session's messages do not come back", async () => {
+    const s = server();
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    const old = { id: crypto.randomUUID(), state: "done", text: "alpha", createdAt: NOW - 50_000, notices: [], reply: "echo alpha" };
+    const reset = { id: crypto.randomUUID(), state: "done", text: "/reset", createdAt: NOW - 40_000, notices: ["Session reset."] };
+    s.events = [said("u5", "user", "alpha", { webId: old.id, ts: NOW - 50_000 }), said("b5", "bot", "echo alpha", { ts: NOW - 49_000 })];
+    s.sends = [old];
+    await h.runTimers();
+    expect(bubbles(h)).toEqual(["hi", "alpha", "echo alpha"]);
+    Object.assign(s, { reset: true, session: null, messages: [], sends: [old, reset] });
+    for (let i = 0; i < 5; i++) await h.runTimers();
+    expect(bubbles(h)).toEqual(["/reset", "Session reset."]);
+    Object.assign(s, { session: "22222222-2222-4222-8222-222222222222", messages: [msg("u6", "user", "beta"), msg("b6", "bot", "echo beta")] });
+    await h.runTimers();
+    s.reset = false;
+    for (let i = 0; i < 5; i++) await h.runTimers();
+    expect(bubbles(h)).toEqual(["beta", "echo beta"]);
+    // The same after a reload.
+    const again = await loadPage(html, s.route, at(A), { ...WIDE, local: h.local });
+    for (let i = 0; i < 5; i++) await again.runTimers();
+    expect(bubbles(again)).toEqual(["beta", "echo beta"]);
+  });
+
+  test("a finished message that never reaches the transcript is shown with its reply", async () => {
+    const s = server();
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    s.sends = [{ id: crypto.randomUUID(), state: "done", text: "lost?", createdAt: NOW + 10, notices: [], reply: "no" }];
+    for (let i = 0; i < 4; i++) await h.runTimers();
+    expect(bubbles(h)).toEqual(["hi", "lost?", "no"]);
   });
 
   test("too long a message is refused in place", async () => {
