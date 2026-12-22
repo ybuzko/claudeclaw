@@ -547,6 +547,35 @@ describe("readTranscriptChunk: following", () => {
     expect(done.cursor.m).toBe(statSync(transcript).size);
   });
 
+  test("initial load inside an unfinished line bigger than the tail budget still delivers it", async () => {
+    // Opening the view while a huge line is mid-write: the tail budget runs out before any
+    // newline is seen. The cursor must sit at the start of that line, not after it.
+    const big = text("x".repeat(400_000), { at: 2 });
+    writeFileSync(transcript, text("a", { at: 1 }) + "\n" + big);
+    const lineStart = statSync(transcript).size - Buffer.byteLength(big);
+    const first = await readTranscriptChunk(transcript, null, { initialBytes: 1024 });
+    expect(first.events).toEqual([]);
+    expect(first.cursor.m).toBe(lineStart);
+    const mid = await readTranscriptChunk(transcript, first.cursor);
+    expect(mid.events).toEqual([]);
+    expect(mid.cursor.m).toBe(lineStart);
+    appendFileSync(transcript, "\n");
+    const done = await readTranscriptChunk(transcript, mid.cursor);
+    expect(done.events.length).toBe(1);
+    expect(done.events[0].text.length).toBeGreaterThan(0);
+    expect(done.cursor.m).toBe(statSync(transcript).size);
+  });
+
+  test("same, when the unfinished line is the whole file", async () => {
+    const big = text("y".repeat(300_000), { at: 1 });
+    writeFileSync(transcript, big);
+    const first = await readTranscriptChunk(transcript, null, { initialBytes: 1024 });
+    expect(first.events).toEqual([]);
+    expect(first.cursor.m).toBe(0);
+    appendFileSync(transcript, "\n");
+    expect((await readTranscriptChunk(transcript, first.cursor)).events.length).toBe(1);
+  });
+
   test("multi-byte UTF-8 split across writes and across read budgets", async () => {
     write(transcript, [text("start", { at: 1 })]);
     const first = await readTranscriptChunk(transcript, null);

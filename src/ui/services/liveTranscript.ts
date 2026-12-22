@@ -629,8 +629,31 @@ async function readTail(
     carryBytes = firstNl;
   }
 
-  // Budget ran out inside an unfinished last line longer than the budget: follow from the end.
-  if (!endFound && pos > 0) endOffset = size;
+  // Budget ran out inside an unfinished last line longer than the budget. The follow must
+  // start at the beginning of that line, or the line would be lost once its newline lands:
+  // keep scanning back for the previous newline (no buffering, no parsing). Only a line
+  // beyond the hard per-line cap is given up on, by following from the end.
+  if (!endFound && pos > 0) {
+    endOffset = size;
+    let scan = pos;
+    let lineStart = -1;
+    while (size - scan <= maxLine) {
+      if (scan === 0) {
+        lineStart = 0;
+        break;
+      }
+      const n = Math.min(TAIL_BLOCK_BYTES, scan);
+      const block = await readAt(fh, scan - n, n);
+      if (block.length < n) break; // file changed underneath us
+      scan -= n;
+      const nl = block.lastIndexOf(NL);
+      if (nl >= 0) {
+        lineStart = scan + nl + 1;
+        break;
+      }
+    }
+    if (lineStart >= 0 && size - lineStart <= maxLine) endOffset = lineStart;
+  }
   let reachedStart = false;
   if (pos === 0 && !stop) {
     // What is left in carry is the file's first line.
