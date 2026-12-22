@@ -136,11 +136,14 @@ describe("web server + Telegram handler (fake Telegram, fake claude)", () => {
     expect(done.notices.length).toBe(1);
     const second = uuid();
     const third = uuid();
-    const queued = await Promise.all([chat.send({ key: KEY, id: second, text: "second" }), chat.send({ key: KEY, id: third, text: "third" })]);
+    // One after the other: concurrent requests have no defined order, and the order is asserted below.
+    const queued = [await chat.send({ key: KEY, id: second, text: "second" }), await chat.send({ key: KEY, id: third, text: "third" })];
     expect(queued.map((q) => q.body.send.state)).toEqual(["queued", "queued"]);
     chat.release();
     await reached(third, "done");
-    const mine = chat.prompts().filter((p) => p.session === chat.prompts()[0].session).map((p) => /wait|second|third/.exec(p.prompt.split("Message:")[1])?.[0]);
+    // "elsewhere" runs at the same time as "please wait", so either may be logged first.
+    const session = chat.prompts().find((p) => p.prompt.includes("please wait"))!.session;
+    const mine = chat.prompts().filter((p) => p.session === session).map((p) => /wait|second|third/.exec(p.prompt.split("Message:")[1])?.[0]);
     expect(mine).toEqual(["wait", "second", "third"]);
     expect((await posts()).map((p) => p.text).filter((t) => /second|third$/.test(t) && t.startsWith("🖥")).map((t) => t.split("\n")[1])).toEqual(["second", "third"]);
   }, 20_000);
