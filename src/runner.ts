@@ -30,6 +30,7 @@ import { buildClockPromptPrefix } from "./timezone";
 import { selectModel } from "./model-router";
 import { recordResult, abortReason, clearSession, startSession } from "./watchdog";
 import { getPluginManager, type EventContext } from "./plugins";
+import { beginLiveRun, classifyRunKind, endLiveRun, updateLiveRun, type LiveRunInit } from "./liveRuns";
 import { combineAttemptUsages, freshTranscriptSnapshot, readTranscriptUsage, snapshotTranscript, usageFromAttempt, type TurnUsage } from "./turnUsage";
 
 const LOGS_DIR = join(process.cwd(), ".claude/claudeclaw/logs");
@@ -285,6 +286,24 @@ const runKeyStore = new AsyncLocalStorage<string>();
 
 function currentRunKey(): string {
   return runKeyStore.getStore() ?? MAIN_RUN_KEY;
+}
+
+// Live-view registry (src/liveRuns.ts): the registry id of the current run travels the
+// same way the run key does, so the spawn helpers can report the session id / model /
+// cwd they actually use. These wrappers never throw: the registry is observability
+// only and must not be able to break a run.
+const liveRunStore = new AsyncLocalStorage<string | undefined>();
+
+function liveBegin(init: LiveRunInit): string | undefined {
+  try { return beginLiveRun(init); } catch { return undefined; }
+}
+
+function livePatch(patch: Parameters<typeof updateLiveRun>[1], id: string | undefined = liveRunStore.getStore()): void {
+  try { updateLiveRun(id, patch); } catch {}
+}
+
+function liveEnd(id: string | undefined): void {
+  try { endLiveRun(id); } catch {}
 }
 
 function incrementRunCount(key: string): void {
@@ -608,6 +627,8 @@ async function runClaudeStream(
   });
 
   trackProc(proc);
+  // Each attempt (primary, fallback, fresh retry) reports what it actually runs with.
+  livePatch({ model, cwd: workspace, sessionId: resumedId });
   let sessionId: string | undefined;
   let resultText = "";
   let stderr = "";
@@ -641,6 +662,7 @@ async function runClaudeStream(
           const event = JSON.parse(trimmed) as Record<string, unknown>;
           if ((event.type === "system" || event.type === "result") && typeof event.session_id === "string") {
             sessionId = event.session_id;
+            livePatch({ sessionId });
           }
           if (event.type === "result") {
             resultEvent = event;
@@ -688,7 +710,10 @@ async function runClaudeStream(
     if (buf.trim()) {
       try {
         const event = JSON.parse(buf) as Record<string, unknown>;
-        if ((event.type === "system" || event.type === "result") && typeof event.session_id === "string") sessionId = event.session_id;
+        if ((event.type === "system" || event.type === "result") && typeof event.session_id === "string") {
+          sessionId = event.session_id;
+          livePatch({ sessionId });
+        }
         if (event.type === "result") {
           resultEvent = event;
           if (typeof event.result === "string") resultText = event.result;
@@ -1107,6 +1132,10 @@ export async function compactCurrentSession(agentName?: string): Promise<{ succe
   const timeoutMs = settings.sessionTimeoutMs;
 
   const compactCwd = agentName ? await ensureAgentDir(agentName) : undefined;
+  const liveId = liveBegin({
+    kind: "compact", name: "compact", agentName,
+    model: settings.model, sessionId: existing.sessionId, cwd: compactCwd ?? process.cwd(),
+  });
   const ok = await runCompact(
     existing.sessionId,
     settings.model,
@@ -1115,7 +1144,7 @@ export async function compactCurrentSession(agentName?: string): Promise<{ succe
     securityArgs,
     timeoutMs,
     compactCwd
-  );
+  ).finally(() => liveEnd(liveId));
 
   return ok
     ? { success: true, message: `✅ Session compact complete (${existing.sessionId.slice(0, 8)})` }
@@ -1137,6 +1166,10 @@ export async function compactCurrentThreadSession(
   const timeoutMs = settings.sessionTimeoutMs;
 
   const compactCwd = agentName ? await ensureAgentDir(agentName) : undefined;
+  const liveId = liveBegin({
+    kind: "compact", name: "compact", threadId, agentName,
+    model: settings.model, sessionId: existing.sessionId, cwd: compactCwd ?? process.cwd(),
+  });
   const ok = await runCompact(
     existing.sessionId,
     settings.model,
@@ -1145,14 +1178,34 @@ export async function compactCurrentThreadSession(
     securityArgs,
     timeoutMs,
     compactCwd
-  );
+  ).finally(() => liveEnd(liveId));
 
   return ok
     ? { success: true, message: `✅ Thread session compact complete (${existing.sessionId.slice(0, 8)})` }
     : { success: false, message: `❌ Compact failed (${existing.sessionId.slice(0, 8)})` };
 }
 
-async function execClaude(
+// Registers the turn in the live-view registry for exactly as long as it executes
+// (queued runs are not listed), then delegates to execClaudeTurn unchanged.
+async function execClaude(...turnArgs: Parameters<typeof execClaudeTurn>): Promise<RunResult> {
+  const [name, , threadId, modelOverride, , agentName, timeoutCategory] = turnArgs;
+  const liveId = liveBegin({
+    // Cron jobs pass their own name as the run name; the timeout category identifies them.
+    kind: timeoutCategory === "job" ? "job" : classifyRunKind(name, threadId),
+    name,
+    threadId,
+    agentName,
+    model: modelOverride ?? "",
+    cwd: process.cwd(),
+  });
+  try {
+    return await liveRunStore.run(liveId, () => execClaudeTurn(...turnArgs));
+  } finally {
+    liveEnd(liveId);
+  }
+}
+
+async function execClaudeTurn(
   name: string,
   prompt: string,
   threadId?: string,
@@ -1211,6 +1264,7 @@ async function execClaude(
   } else {
     primaryConfig = { model, api };
   }
+  livePatch({ model: primaryConfig.model, sessionId: existing?.sessionId });
 
   const fallbackConfig: ModelConfig = {
     model: fallback?.model ?? "",
@@ -1597,7 +1651,17 @@ export async function run(
   );
 }
 
-async function streamClaude(
+// Web-chat path: same live-view registration as execClaude, around streamClaudeTurn.
+async function streamClaude(...turnArgs: Parameters<typeof streamClaudeTurn>): Promise<void> {
+  const liveId = liveBegin({ kind: classifyRunKind(turnArgs[0]), name: turnArgs[0], model: "", cwd: process.cwd() });
+  try {
+    return await liveRunStore.run(liveId, () => streamClaudeTurn(...turnArgs));
+  } finally {
+    liveEnd(liveId);
+  }
+}
+
+async function streamClaudeTurn(
   name: string,
   prompt: string,
   onChunk: (text: string) => void,
@@ -1619,6 +1683,7 @@ async function streamClaude(
   const existing = await getSession();
   const { security, model, api } = getSettings();
   const securityArgs = buildSecurityArgs(security);
+  livePatch({ model, sessionId: existing?.sessionId });
 
   // Plugins: before_agent_start
   const streamPm = getPluginManager();
@@ -1705,6 +1770,7 @@ async function streamClaude(
         if (event.type === "system" && (event.subtype === "init" || event.session_id)) {
           // Capture session ID for new sessions
           const sid = event.session_id as string | undefined;
+          if (typeof sid === "string") livePatch({ sessionId: sid });
           if (sid && !existing) {
             await createSession(sid);
             console.log(`[${new Date().toLocaleTimeString()}] Session created (stream-json): ${sid}`);
@@ -1785,7 +1851,8 @@ async function streamClaude(
       `[${new Date().toLocaleTimeString()}] Stale session ${existing.sessionId.slice(0, 8)} for ${name} (stream); recovering with a new session...`
     );
     await backupSession();
-    await streamClaude(name, prompt, onChunk, onUnblock, onAgentEvent);
+    // Same live-view entry: the retry's init event replaces the stale session id.
+    await streamClaudeTurn(name, prompt, onChunk, onUnblock, onAgentEvent);
     return;
   }
 
@@ -1885,11 +1952,16 @@ export async function runFork(prompt: string): Promise<RunResult> {
   const baseEnv = cleanSpawnEnv();
   const securityArgs = buildSecurityArgs(security);
 
+  // `--output-format json` only prints the session id at exit, so pick it up front:
+  // that lets the live view follow the fork's transcript while it runs.
+  const forkSessionId = crypto.randomUUID();
+
   const args = [
     CLAUDE_EXECUTABLE, "-p", prompt,
     "--output-format", "json",
     ...securityArgs,
     "--model", FORK_MODEL,
+    "--session-id", forkSessionId,
     "--append-system-prompt", FORK_SYSTEM_PROMPT,
   ];
 
@@ -1898,6 +1970,10 @@ export async function runFork(prompt: string): Promise<RunResult> {
     stderr: "pipe",
     env: buildChildEnv(baseEnv, FORK_MODEL, api),
   });
+
+  const liveId = liveBegin({ kind: "fork", name: "fork", model: FORK_MODEL, sessionId: forkSessionId, cwd: process.cwd() });
+  const endLive = () => liveEnd(liveId);
+  proc.exited.then(endLive, endLive);
 
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
