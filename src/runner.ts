@@ -16,6 +16,7 @@ import {
   peekSession,
   incrementMessageCount,
   backupSession,
+  setContextWindow,
 } from "./sessions";
 import { needsRotation, rotateSession, loadLatestSummary } from "./rotation";
 import {
@@ -24,7 +25,9 @@ import {
   removeThreadSession,
   incrementThreadTurn,
   markThreadCompactWarned,
+  setThreadContextWindow,
 } from "./sessionManager";
+import { ContextWindowTracker } from "./contextWindow";
 import { getSettings, DEFAULT_SESSION_TIMEOUT_MS, type ModelConfig, type SecurityConfig } from "./config";
 import { buildClockPromptPrefix } from "./timezone";
 import { selectModel } from "./model-router";
@@ -607,7 +610,7 @@ async function runClaudeStream(
   cwd?: string,
   onChunk?: (text: string) => void,
   onToolEvent?: (line: string) => void
-): Promise<{ rawStdout: string; stderr: string; exitCode: number; sessionId?: string; usage: TurnUsage | null }> {
+): Promise<{ rawStdout: string; stderr: string; exitCode: number; sessionId?: string; usage: TurnUsage | null; contextWindow?: number }> {
   const args = [...baseArgs];
   const normalizedModel = model.trim().toLowerCase();
   if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
@@ -633,6 +636,7 @@ async function runClaudeStream(
   let resultText = "";
   let stderr = "";
   let resultEvent: Record<string, unknown> | null = null;
+  const windowTracker = new ContextWindowTracker();
 
   const readUsage = async (): Promise<TurnUsage | null> => {
     const snapshot = transcriptStart ?? (sessionId ? freshTranscriptSnapshot(workspace, sessionId, env) : null);
@@ -660,6 +664,7 @@ async function runClaudeStream(
         if (!trimmed) continue;
         try {
           const event = JSON.parse(trimmed) as Record<string, unknown>;
+          windowTracker.observe(event);
           if ((event.type === "system" || event.type === "result") && typeof event.session_id === "string") {
             sessionId = event.session_id;
             livePatch({ sessionId });
@@ -710,6 +715,7 @@ async function runClaudeStream(
     if (buf.trim()) {
       try {
         const event = JSON.parse(buf) as Record<string, unknown>;
+        windowTracker.observe(event);
         if ((event.type === "system" || event.type === "result") && typeof event.session_id === "string") {
           sessionId = event.session_id;
           livePatch({ sessionId });
@@ -739,7 +745,7 @@ async function runClaudeStream(
     if (streamJsonTimeoutId) clearTimeout(streamJsonTimeoutId);
     await proc.exited;
     mainActiveProcs.delete(proc);
-    return { rawStdout: resultText, stderr: stderr.trim(), exitCode: proc.exitCode ?? 1, sessionId, usage: await readUsage() };
+    return { rawStdout: resultText, stderr: stderr.trim(), exitCode: proc.exitCode ?? 1, sessionId, usage: await readUsage(), contextWindow: windowTracker.contextWindow };
   } catch (err) {
     if (streamJsonTimeoutId) clearTimeout(streamJsonTimeoutId);
     mainActiveProcs.delete(proc);
@@ -747,7 +753,7 @@ async function runClaudeStream(
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[${new Date().toLocaleTimeString()}] ${message}`);
     const usage = stopped ? await readUsage() : usageFromAttempt(resultEvent, null, Date.now() - startedAt);
-    return { rawStdout: "", stderr: message, exitCode: 124, sessionId, usage };
+    return { rawStdout: "", stderr: message, exitCode: 124, sessionId, usage, contextWindow: windowTracker.contextWindow };
   }
 }
 
@@ -1509,6 +1515,14 @@ async function execClaudeTurn(
     }
   }
 
+  // /context reads the primary session, so a fallback run's window doesn't apply to it.
+  const saveContextWindow = async (contextWindow: number | undefined) => {
+    if (!contextWindow || usedFallback) return;
+    if (threadId) await setThreadContextWindow(threadId, sessionId, contextWindow);
+    else await setContextWindow(sessionId, contextWindow, agentName);
+  };
+  await saveContextWindow(exec.contextWindow);
+
   const result: RunResult = {
     stdout,
     stderr,
@@ -1589,6 +1603,7 @@ async function execClaudeTurn(
     if (compactOk) {
       console.log(`[${new Date().toLocaleTimeString()}] Retrying ${name} after compact...`);
       const retryExec = await runStream(args, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd);
+      await saveContextWindow(retryExec.contextWindow);
       const retryResult: RunResult = {
         stdout: retryExec.rawStdout,
         stderr: retryExec.stderr,
@@ -1742,6 +1757,8 @@ async function streamClaudeTurn(
   let buf = "";
   let unblocked = false;
   let textEmitted = false;
+  let sessionId = existing?.sessionId;
+  const windowTracker = new ContextWindowTracker();
   // Track pending Agent tool calls: tool_use_id → description
   const pendingAgents = new Map<string, string>();
 
@@ -1766,6 +1783,7 @@ async function streamClaudeTurn(
       if (!trimmed) continue;
       try {
         const event = JSON.parse(trimmed) as Record<string, unknown>;
+        windowTracker.observe(event);
 
         if (event.type === "system" && (event.subtype === "init" || event.session_id)) {
           // Capture session ID for new sessions
@@ -1773,6 +1791,7 @@ async function streamClaudeTurn(
           if (typeof sid === "string") livePatch({ sessionId: sid });
           if (sid && !existing) {
             await createSession(sid);
+            sessionId = sid;
             console.log(`[${new Date().toLocaleTimeString()}] Session created (stream-json): ${sid}`);
           }
         } else if (event.type === "assistant") {
@@ -1837,6 +1856,11 @@ async function streamClaudeTurn(
     }
   }
 
+  // A final result event need not end with a newline.
+  if (buf.trim()) {
+    try { windowTracker.observe(JSON.parse(buf)); } catch {}
+  }
+
   await proc.exited;
   const stderrText = await stderrPromise;
 
@@ -1861,6 +1885,8 @@ async function streamClaudeTurn(
 
   // Plugins: agent_end
   if (streamPm) streamPm.emitAsync("agent_end", { messages: [] }, streamCtx);
+
+  if (sessionId && windowTracker.contextWindow) await setContextWindow(sessionId, windowTracker.contextWindow);
 
   // Count this invocation for rotation tracking.
   await incrementMessageCount();

@@ -1,4 +1,5 @@
 import { ensureProjectClaudeMd, run, runUserMessage, runFork, killActive, isThreadBusy, compactCurrentSession, compactCurrentThreadSession, isRateLimited, getRateLimitResetAt, getPermissionMode, setPermissionMode, type PermissionMode } from "../runner";
+import { formatContextReport } from "../contextWindow";
 import { wrapUntrusted } from "../prompt-safety";
 import { isAllowed } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
@@ -375,12 +376,6 @@ function extensionFromAudioMimeType(mimeType?: string): string {
     default:
       return "";
   }
-}
-
-function buildProgressBar(current: number, max: number, width: number = 20): string {
-  const ratio = Math.min(current / max, 1);
-  const filled = Math.round(ratio * width);
-  return "█".repeat(filled) + "░".repeat(width - filled);
 }
 
 function extractTelegramCommand(text: string): string | null {
@@ -1451,23 +1446,12 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       const input = lastUsage.input_tokens ?? 0;
       const cacheCreation = lastUsage.cache_creation_input_tokens ?? 0;
       const cacheRead = lastUsage.cache_read_input_tokens ?? 0;
-      const totalContext = input + cacheCreation + cacheRead;
-      const maxContext = 200000;
-      const pct = ((totalContext / maxContext) * 100).toFixed(1);
-      const bar = buildProgressBar(totalContext, maxContext);
-      const msg = [
-        `📐 **Context Window**`,
-        `${bar} ${pct}%`,
-        ``,
-        `Total: \`${totalContext.toLocaleString()}\` / \`${maxContext.toLocaleString()}\` tokens`,
-        `├ Input: \`${input.toLocaleString()}\``,
-        `├ Cache creation: \`${cacheCreation.toLocaleString()}\``,
-        `├ Cache read: \`${cacheRead.toLocaleString()}\``,
-        `└ Output (cumulative): \`${totalOutput.toLocaleString()}\``,
-        ``,
-        `Turns: ${session.turnCount ?? 0}`,
-      ];
-      await sendMessage(config.token, chatId, msg.join("\n"), threadId);
+      const msg = formatContextReport({
+        input, cacheCreation, cacheRead, totalOutput,
+        turnCount: session.turnCount ?? 0,
+        contextWindow: session.contextWindow,
+      });
+      await sendMessage(config.token, chatId, msg, threadId);
     } catch (err) {
       await sendMessage(config.token, chatId, `Failed to read context: ${err instanceof Error ? err.message : err}`, threadId);
     }

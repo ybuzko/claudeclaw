@@ -11,6 +11,8 @@ export interface ThreadSession {
   lastUsedAt: string;
   turnCount: number;
   compactWarned: boolean;
+  /** Context window of the main model, as reported by the last finished run. */
+  contextWindow?: number;
 }
 
 interface SessionsData {
@@ -87,6 +89,15 @@ export async function incrementThreadTurn(threadId: string): Promise<number> {
   session.turnCount += 1;
   await saveSessions(data);
   return session.turnCount;
+}
+
+/** Save the main model's context window, unless the session was replaced since the run began. */
+export async function setThreadContextWindow(threadId: string, sessionId: string, contextWindow: number): Promise<void> {
+  const data = await loadSessions();
+  const session = data.threads[threadId];
+  if (session?.sessionId !== sessionId) return;
+  session.contextWindow = contextWindow;
+  await saveSessions(data);
 }
 
 /** Mark compact warning sent for a thread session. */
