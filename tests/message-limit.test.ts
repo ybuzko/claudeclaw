@@ -121,3 +121,18 @@ describe("message length limit (fake Telegram, fake claude)", () => {
     expect(chat.prompts()).toEqual([]);
   });
 });
+
+test("Telegram: a voice transcript longer than 2000 characters reaches the prompt whole", async () => {
+  const transcript = message(5000, "spoken words ");
+  const stt = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ text: transcript }) });
+  const chat = await startWebChat({ topics: [{ thread: 7 }], polling: true, settings: { stt: { baseUrl: `http://127.0.0.1:${stt.port}` } } });
+  try {
+    await chat.control("incoming", { voice: { file_id: "v1" }, chat: { id: CHAT_ID, type: "supergroup" }, message_thread_id: 7, from: { id: OWNER_ID, first_name: "Olive", username: "olive" } });
+    await until("run", async () => chat.prompts().length, 15_000);
+    const body = /<(untrusted-voice-transcript-\w+)>\n([\s\S]*)\n<\/\1>/.exec(chat.prompts()[0].prompt)?.[2];
+    expect(body).toBe(transcript);
+  } finally {
+    await chat.stop();
+    stt.stop(true);
+  }
+}, 30_000);
