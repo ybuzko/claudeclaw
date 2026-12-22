@@ -45,6 +45,8 @@ const telegram = Bun.serve({
     api.push({ method, body, at: Date.now() });
     if (refuse && refuse === method) return Response.json({ ok: false, error_code: 403, description: "refused by the test" }, { status: 403 });
     if (method === "getMe") return Response.json({ ok: true, result: { id: 42, is_bot: true, username: "fake_bot", first_name: "Fake" } });
+    // Also answers the download of that path: the catch-all reply stands in for the audio bytes.
+    if (method === "getFile") return Response.json({ ok: true, result: { file_path: "voice.oga" } });
     if (method === "getChatMember") return Response.json({ ok: true, result: { status: "creator", user: { id: body.user_id, first_name: "Olive", username: "olive" } } });
     if (method === "sendMessage") return Response.json({ ok: true, result: { message_id: nextId++, chat: { id: body.chat_id }, text: body.text } });
     return Response.json({ ok: true, result: true });

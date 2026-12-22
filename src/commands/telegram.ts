@@ -2077,7 +2077,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       promptParts.push("The user attached an image, but downloading it failed. Respond and ask them to resend.");
     }
     if (voiceTranscript) {
-      promptParts.push(`Voice transcript: ${wrapUntrusted("voice-transcript", voiceTranscript, 2000)}`);
+      promptParts.push(`Voice transcript: ${wrapUntrusted("voice-transcript", voiceTranscript, MAX_USER_TEXT_CHARS)}`);
     } else if (voicePath) {
       const { delegateTool } = getSettings().stt;
       if (delegateTool) {
