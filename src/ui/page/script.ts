@@ -1529,7 +1529,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     // HTML strings, and only ever lands in a URL after encodeURIComponent, behind "#".
     var TC_LIST_MS = 5000;
     // The list is not on screen (a phone showing a topic): only the unread count needs it.
-    var TC_LIST_BACK_MS = 15000;
+    var TC_LIST_BACK_MS = 8000;
     var TC_POLL_MS = 4000;
     // While the agent works or a message is on its way.
     var TC_POLL_BUSY_MS = 1500;
@@ -2845,7 +2845,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     }
 
     function tcTakeState(id, send) {
-      tcOutboxPut(id, { state: liveStr(send.state), error: liveStr(send.error), unsure: false });
+      tcOutboxPut(id, { state: liveStr(send.state), error: liveStr(send.error), accepted: send.accepted === true, unsure: false });
     }
 
     function tcRetry(item) {
@@ -2944,7 +2944,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         row.classList.toggle("tc-msg-unsent", bad);
         var line = liveEl("div", "tc-out-state");
         var words = { sending: "sending…", queued: "queued", working: "working…", done: "sent" };
-        line.appendChild(liveEl("span", "tc-out-text", bad ? (m.unsure ? "" : "Not sent. ") + (m.error || "") : words[m.state] || m.state));
+        line.appendChild(liveEl("span", "tc-out-text", bad ? (m.unsure || m.accepted ? "" : "Not sent. ") + (m.error || "") : words[m.state] || m.state));
         if (bad) {
           [["Try again", function() { tcRetry(m); }], ["Edit", function() { tcEditAgain(m); }], ["Discard", function() { tcOutboxPut(m.id, null); tcRenderOutbox(v, v.sends || []); }]].forEach(function(b) {
             var btn = liveEl("button", "tc-out-btn", b[0]);
@@ -3094,7 +3094,10 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
 
     function tcScrollBottom() {
       if (tcScrollEl) tcScrollEl.scrollTop = tcScrollEl.scrollHeight;
-      if (tcView) tcView.pinned = true;
+      if (tcView) {
+        tcView.pinned = true;
+        if (tcScrollEl) tcView.scrollY = tcScrollEl.scrollTop;
+      }
       tcShowNewBtn(false);
     }
 
@@ -3104,14 +3107,26 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
 
     if (tcNewBtn) tcNewBtn.addEventListener("click", tcScrollBottom);
 
+    var tcScrollSize = "";
     // Remembered while visible: a hidden element reports (and later restarts at) zero.
     if (tcScrollEl) {
       tcScrollEl.addEventListener("scroll", function() {
         if (!tcView || !tcShown || !tcScrollEl.clientHeight) return;
+        // Only scrolling up lets go of the bottom. A resize moves the text under the reader too,
+        // and its scroll event comes before the ResizeObserver below puts things right.
+        var size = tcScrollEl.clientWidth + "x" + tcScrollEl.clientHeight;
+        var resized = size !== tcScrollSize;
+        tcScrollSize = size;
+        tcView.pinned = tcNearBottom() || (tcView.pinned && (resized || tcScrollEl.scrollTop >= tcView.scrollY));
         tcView.scrollY = tcScrollEl.scrollTop;
-        tcView.pinned = tcNearBottom();
         if (tcNewBtn && !tcNewBtn.hidden && tcView.pinned) tcShowNewBtn(false);
       }, { passive: true });
+    }
+    // Unfolding something at the end: its start is what the reader wants to see.
+    if (tcMsgsEl) {
+      tcMsgsEl.addEventListener("click", function() {
+        setTimeout(function() { if (tcView && tcShown) tcView.pinned = tcNearBottom(); }, 0);
+      });
     }
     if (tcListView) {
       tcListView.addEventListener("scroll", function() {
@@ -3121,6 +3136,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     // The composer grows, a phone's keyboard opens: a reader at the bottom stays there.
     if (tcScrollEl && window.ResizeObserver) {
       new ResizeObserver(function() {
+        tcScrollSize = tcScrollEl.clientWidth + "x" + tcScrollEl.clientHeight;
         if (tcView && tcView.pinned && tcShown) tcScrollBottom();
       }).observe(tcScrollEl);
     }

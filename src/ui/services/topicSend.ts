@@ -16,6 +16,8 @@ export interface TopicSend {
   createdAt: number;
   /** busy / failed: why, for the person who typed it. */
   error?: string;
+  /** The message was accepted, so it is in the Telegram topic even if the turn failed later. */
+  accepted?: boolean;
   /** What the bot said outside the agent's session: answers to commands. */
   notices: string[];
   /** The agent's reply; the page only needs it when the turn is not in the topic's transcript. */
@@ -145,6 +147,7 @@ export async function sendToTopic(body: unknown, deps: SendDeps, settleMs = SETT
   const setState = (state: SendState, error?: string) => {
     if (isFinal(record.send.state)) return;
     record.send.state = state;
+    if (state !== "busy" && state !== "failed") record.send.accepted = true;
     if (error) record.send.error = error.slice(0, MAX_NOTICE_CHARS);
     record.updatedAt = Date.now();
     settle();

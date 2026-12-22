@@ -181,6 +181,7 @@ describe("web server + Telegram handler (fake Telegram, fake claude)", () => {
     await chat.control("refuse", "sendMessage");
     const res = await chat.send({ key: KEY, id: uuid(), text: "hi" });
     expect([res.status, res.body.send.state]).toEqual([502, "failed"]);
+    expect(res.body.send.accepted).toBeUndefined();
     expect(chat.prompts()).toEqual([]);
     await chat.control("refuse", "");
     expect((await chat.send({ key: KEY, id: uuid(), text: "hi" })).status).toBe(202); // the topic is not left claimed
@@ -191,6 +192,7 @@ describe("web server + Telegram handler (fake Telegram, fake claude)", () => {
     await chat.send({ key: KEY, id, text: "boom" });
     const failed = await reached(id, "failed");
     expect(failed.error).toContain("fake failure");
+    expect(failed.accepted).toBe(true); // it is in the Telegram topic, unlike a refused message
     await until("error in Telegram", async () => (await posts()).some((p) => p.text.includes("fake failure")));
   });
 

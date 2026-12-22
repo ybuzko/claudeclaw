@@ -384,6 +384,17 @@ describe("message box", () => {
     expect(h.$("chat-topic-input").value).toBe("typed since\nnow");
   });
 
+  test("a turn that failed later is not called unsent", async () => {
+    const s = server();
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    type(h, "go");
+    enter(h);
+    await h.flush();
+    s.sends = [{ id: s.posted[0].id, state: "failed", accepted: true, error: "Error (exit 3)", text: "go", createdAt: NOW, notices: [] }];
+    await h.runTimers();
+    expect(outbox(h)[0].querySelector(".tc-out-text")!.textContent).toBe("Error (exit 3)");
+  });
+
   test("a command's answer is shown in the chat, once", async () => {
     const s = server();
     const h = await loadPage(html, s.route, at(A), WIDE);
