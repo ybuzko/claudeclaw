@@ -116,6 +116,7 @@ ${pageStyles}
       <button class="tab-btn tab-btn-active" id="tab-dashboard" type="button" role="tab" aria-selected="true" aria-controls="dashboard-panel">Dashboard</button>
       <button class="tab-btn" id="tab-chat" type="button" role="tab" aria-selected="false" aria-controls="chat-panel">Chat</button>
       <button class="tab-btn" id="tab-usage" type="button" role="tab" aria-selected="false" aria-controls="usage-panel">Usage</button>
+      <button class="tab-btn" id="tab-live" type="button" role="tab" aria-selected="false" aria-controls="live-panel">Live</button>
     </nav>
     <div id="dashboard-panel">
     <section class="hero">
@@ -195,6 +196,34 @@ ${pageStyles}
           <div class="usage-loading">Loading usage data...</div>
         </div>
       </section>
+    </div>
+    <div id="live-panel" class="live-panel" hidden>
+      <div id="live-list-view">
+        <div class="live-inline-error" id="live-list-error" role="status" hidden></div>
+        <section class="live-section" aria-labelledby="live-running-title">
+          <h2 class="live-section-title" id="live-running-title">Running now</h2>
+          <div class="live-entries" id="live-running">
+            <div class="live-empty">Loading…</div>
+          </div>
+        </section>
+        <section class="live-section" id="live-finished-section" aria-labelledby="live-finished-title" hidden>
+          <h2 class="live-section-title" id="live-finished-title">Recently finished longjobs</h2>
+          <div class="live-entries" id="live-finished"></div>
+        </section>
+      </div>
+      <div id="live-detail-view" hidden>
+        <div class="live-detail-head">
+          <a class="live-back" id="live-back" href="#live" aria-label="Back to the list of runs">← Back</a>
+          <div class="live-detail-info">
+            <div class="live-detail-title" id="live-detail-title"></div>
+            <div class="live-detail-meta" id="live-detail-meta"></div>
+          </div>
+        </div>
+        <div class="live-note" id="live-history-note" hidden>Showing recent history only</div>
+        <div class="live-events" id="live-events" role="log" aria-label="Run activity"></div>
+        <div class="live-status" id="live-detail-status" role="status"></div>
+        <button class="live-new-activity" id="live-new-activity" type="button" hidden>↓ New activity</button>
+      </div>
     </div>
     <div id="chat-panel" class="chat-panel" hidden>
       <div class="chat-layout">

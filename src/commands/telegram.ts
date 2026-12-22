@@ -658,7 +658,7 @@ loadTelegramState();
 const MODEL_HAIKU = "haiku";
 const MODEL_SONNET = "sonnet";
 const MODEL_OPUS = "opus";
-const MODEL_PINNED_IDS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+const MODEL_PINNED_IDS = ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"];
 const MODEL_FABLE = "fable";
 const MODEL_FABLE_IDS = ["claude-fable-5-2", "claude-fable-5-1"];
 
