@@ -12,6 +12,7 @@ import { runUserMessage } from "../runner";
 import { peekSession } from "../sessions";
 import { peekThreadSession } from "../sessionManager";
 import { handleInject, parseInjectBody } from "./services/inject";
+import { buildLiveList, readLiveTranscript } from "./services/live";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 
@@ -238,6 +239,29 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
           return json(await readSessionMessages(sessionId, limit, offset));
         } catch (err) {
           return json({ ok: false, error: String(err) });
+        }
+      }
+
+      // Live view (read-only). Both routes sit behind the /api/* token check above.
+      if (url.pathname === "/api/live" && req.method === "GET") {
+        try {
+          return json(await buildLiveList());
+        } catch {
+          return json({ ok: false, error: "live list failed" }, 500);
+        }
+      }
+
+      if (url.pathname === "/api/live/transcript" && req.method === "GET") {
+        try {
+          const result = await readLiveTranscript(
+            url.searchParams.get("ref"),
+            url.searchParams.get("cursor"),
+            url.searchParams.get("session"),
+          );
+          return json(result.body, result.status);
+        } catch {
+          // Never echo internals (paths) back to the client.
+          return json({ ok: false, error: "transcript read failed" }, 500);
         }
       }
 

@@ -4,10 +4,10 @@
  * within a byte budget, following reads forward from byte offsets held in a cursor.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { open, readdir, stat, type FileHandle } from "node:fs/promises";
+import { constants as fsConstants, existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstat, open, readdir, realpath, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import {
   AGENT_ID_RE,
   isSessionId,
@@ -64,6 +64,9 @@ const SCAN_BLOCK_BYTES = 1024 * 1024;
 export function projectSlug(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, "-");
 }
+
+/** Read-only, refusing to follow a symlink in the final path component. */
+const READ_NOFOLLOW = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
 
 function projectsRoot(): string {
   const base = process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), ".claude");
@@ -670,6 +673,11 @@ async function listSubagents(transcriptPath: string): Promise<SubagentFile[] | n
   const dir = join(transcriptPath.slice(0, -".jsonl".length), "subagents");
   let names: string[];
   try {
+    // The session dir and its subagents dir must be real directories beside the transcript:
+    // a symlink in either position could point the reader outside the projects root.
+    const realParent = await realpath(dirname(transcriptPath));
+    const expected = join(realParent, basename(transcriptPath, ".jsonl"), "subagents");
+    if ((await realpath(dir)) !== expected) return null;
     names = await readdir(dir);
   } catch {
     return null;
@@ -681,7 +689,8 @@ async function listSubagents(transcriptPath: string): Promise<SubagentFile[] | n
     if (!AGENT_ID_RE.test(id) || id === "__proto__") continue;
     const path = join(dir, name);
     try {
-      const st = await stat(path);
+      // lstat: a symlinked agent file is skipped, never followed.
+      const st = await lstat(path);
       if (!st.isFile()) continue;
       out.push({ id, path, metaPath: join(dir, `agent-${id}.meta.json`), size: st.size, mtimeMs: st.mtimeMs });
     } catch {}
@@ -693,7 +702,7 @@ async function listSubagents(transcriptPath: string): Promise<SubagentFile[] | n
 async function loadAgentRef(file: SubagentFile): Promise<LiveAgentRef> {
   const ref: LiveAgentRef = { id: file.id, label: `subagent ${shortId(file.id)}` };
   try {
-    const fh = await open(file.metaPath, "r");
+    const fh = await open(file.metaPath, READ_NOFOLLOW);
     try {
       const st = await fh.stat();
       if (st.isFile() && st.size > 0 && st.size <= 256 * 1024) {
@@ -739,7 +748,7 @@ function mergeByTime(streams: LiveEvent[][]): LiveEvent[] {
 async function openForRead(path: string): Promise<{ fh: FileHandle; size: number; mtimeMs: number } | null> {
   let fh: FileHandle;
   try {
-    fh = await open(path, "r");
+    fh = await open(path, READ_NOFOLLOW);
   } catch {
     return null;
   }
