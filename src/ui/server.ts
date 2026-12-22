@@ -14,12 +14,13 @@ import { peekThreadSession } from "../sessionManager";
 import { handleInject, parseInjectBody } from "./services/inject";
 import { buildLiveList, readLiveTranscript } from "./services/live";
 import { findSendTarget, listTopics, readTopicActivity, readTopicMessages } from "./services/topics";
-import { sendToTopic } from "./services/topicSend";
+import { MAX_SEND_CHARS, sendToTopic } from "./services/topicSend";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 
 /** Largest accepted body of a message to a topic: the text limit in any encoding, and some JSON around it. */
-const MAX_SEND_BODY_BYTES = 64 * 1024;
+// A character takes at most 6 bytes in JSON (\uXXXX); the rest is for the key and id.
+const MAX_SEND_BODY_BYTES = MAX_SEND_CHARS * 6 + 8 * 1024;
 
 export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
   const topicsWritable = (): boolean => {
@@ -328,7 +329,7 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
         let body: unknown;
         try {
           const raw = await req.text();
-          if (Buffer.byteLength(raw) > MAX_SEND_BODY_BYTES) return json({ ok: false, error: "message is too long" }, 413);
+          if (Buffer.byteLength(raw) > MAX_SEND_BODY_BYTES) return json({ ok: false, error: "message is too long. Send the text as a file in Telegram instead." }, 413);
           body = JSON.parse(raw);
         } catch {
           return json({ ok: false, error: "invalid JSON" }, 400);

@@ -442,10 +442,21 @@ describe("message box", () => {
   test("too long a message is refused in place", async () => {
     const s = server();
     const h = await loadPage(html, s.route, at(A), WIDE);
-    type(h, "x".repeat(8001));
+    type(h, "x".repeat(20_001));
     enter(h);
     expect(s.posted).toEqual([]);
-    expect(h.$("chat-topic-form-error").textContent).toContain("Too long");
-    expect(h.$("chat-topic-input").value.length).toBe(8001);
+    expect(h.$("chat-topic-form-error").textContent).toBe(
+      "Too long: 20001 characters, at most 20000 fit in one message. Send it as a file in Telegram instead.");
+    expect(h.$("chat-topic-input").value.length).toBe(20_001);
+  });
+
+  test("a message exactly at the limit is sent whole", async () => {
+    const s = server();
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    const text = "я".repeat(20_000);
+    type(h, text);
+    enter(h);
+    expect(s.posted.length).toBe(1);
+    expect(JSON.stringify(s.posted)).toContain(text);
   });
 });

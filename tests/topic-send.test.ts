@@ -236,7 +236,7 @@ describe("web server + Telegram handler (fake Telegram, fake claude)", () => {
     expect((await chat.send(body(), { ...auth, Origin: "https://evil.example" })).status).toBe(403);
     expect((await chat.send(body(), { ...auth, "Content-Type": "text/plain" })).status).toBe(415);
     expect((await chat.send("{", auth)).status).toBe(400);
-    expect((await chat.send("x".repeat(70_000), auth)).status).toBe(413);
+    expect((await chat.send("x".repeat(200_000), auth)).status).toBe(413);
     const get = await fetch(`${chat.base}/api/topics/send`, { headers: { Authorization: "Bearer " + WEB_TOKEN } });
     expect(get.status).toBeGreaterThanOrEqual(400);
     for (const key of [topicKey(999), "tg:-100999:7", "web", "discord:1", "__proto__", "../x", "", null, { a: 1 }]) {

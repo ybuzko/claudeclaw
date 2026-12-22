@@ -1,6 +1,6 @@
 import { ensureProjectClaudeMd, run, runUserMessage, runFork, killActive, isThreadBusy, compactCurrentSession, compactCurrentThreadSession, isRateLimited, getRateLimitResetAt, getPermissionMode, setPermissionMode, type PermissionMode } from "../runner";
 import { formatContextReport } from "../contextWindow";
-import { wrapUntrusted } from "../prompt-safety";
+import { MAX_USER_TEXT_CHARS, tooLongNotice, wrapUntrusted } from "../prompt-safety";
 import { isAllowed } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
 import { loadPendingResume } from "../pending-resume";
@@ -1913,6 +1913,12 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     return;
   }
 
+  // Refused whole, before the topic is claimed or the message acked. Split parts are already merged.
+  if (text.length > MAX_USER_TEXT_CHARS) {
+    await sendMessage(config.token, chatId, tooLongNotice(text.length, "Please send the text as a file instead."), threadId);
+    return;
+  }
+
   // Decide busy-vs-run and claim the topic in one synchronous step. The runner only
   // counts a run once runUserMessage starts, which is after downloads/transcription;
   // without the claim, a second message landing in that window passes the busy check
@@ -2050,9 +2056,9 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       const args = text.trim().slice(command!.length).trim();
       promptParts.push(`<command-name>${command}</command-name>`);
       promptParts.push(skillContext);
-      if (args) promptParts.push(`User arguments: ${wrapUntrusted("skill-arguments", args)}`);
+      if (args) promptParts.push(`User arguments: ${wrapUntrusted("skill-arguments", args, MAX_USER_TEXT_CHARS)}`);
     } else if (text.trim()) {
-      promptParts.push(`Message: ${wrapUntrusted("user-message", text)}`);
+      promptParts.push(`Message: ${wrapUntrusted("user-message", text, MAX_USER_TEXT_CHARS)}`);
     }
     if (imagePaths.length === 1) {
       promptParts.push(`Image path: ${imagePaths[0]}`);

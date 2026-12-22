@@ -1,3 +1,5 @@
+import { MAX_USER_TEXT_CHARS } from "../../prompt-safety";
+
 export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     (function() {
       var stored = sessionStorage.getItem("__claw_tok");
@@ -1533,7 +1535,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     var TC_POLL_MS = 4000;
     // While the agent works or a message is on its way.
     var TC_POLL_BUSY_MS = 1500;
-    var TC_MAX_CHARS = 8000;
+    var TC_MAX_CHARS = ${MAX_USER_TEXT_CHARS};
     // How long a message may stay unknown to the server before it counts as not sent.
     var TC_LOST_MS = 20000;
     var TC_PAGE = 30;
@@ -2802,7 +2804,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       var text = tcInput.value.trim();
       if (!text) return;
       if (text.length > TC_MAX_CHARS) {
-        tcSetFormError("Too long: " + text.length + " characters, at most " + TC_MAX_CHARS + " fit in one message.");
+        tcSetFormError("Too long: " + text.length + " characters, at most " + TC_MAX_CHARS + " fit in one message. Send it as a file in Telegram instead.");
         return;
       }
       var item = { id: tcNewId(), key: v.key, text: text, at: Date.now(), state: "sending" };
