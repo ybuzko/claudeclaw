@@ -450,6 +450,23 @@ describe("matchLongjobSession", () => {
     expect(await matchLongjobSession({ cwd, startedAt: start, prompt: "hello world" })).toBe(SID_B);
   });
 
+  test("identical job started seconds later does not pick up the earlier job's transcript", async () => {
+    // Job A started at `start`, its transcript began 0.7 s later. Job B (same cwd and prompt)
+    // started 2 s after A; only A's transcript exists so far.
+    transcript(cwd, SID_A, { prompt: "hello world", ts: start + 700 });
+    expect(await matchLongjobSession({ cwd, startedAt: start + 2000, prompt: "hello world" })).toBeNull();
+    transcript(cwd, SID_B, { prompt: "hello world", ts: start + 3300 });
+    expect(await matchLongjobSession({ cwd, startedAt: start + 2000, prompt: "hello world" })).toBe(SID_B);
+    expect(await matchLongjobSession({ cwd, startedAt: start, prompt: "hello world" })).toBe(SID_A);
+  });
+
+  test("sessions attributed to another job are excluded", async () => {
+    transcript(cwd, SID_A, { prompt: "hello world", ts: start + 2500 });
+    transcript(cwd, SID_B, { prompt: "hello world", ts: start + 4000 });
+    const exclude = new Set([SID_A]);
+    expect(await matchLongjobSession({ cwd, startedAt: start + 2000, prompt: "hello world", exclude })).toBe(SID_B);
+  });
+
   test("prompt with trailing newline", async () => {
     transcript(cwd, SID_A, { prompt: "line one\nline two", ts: start + 700 });
     expect(await matchLongjobSession({ cwd, startedAt: start, prompt: "line one\nline two\n\n" })).toBe(SID_A);

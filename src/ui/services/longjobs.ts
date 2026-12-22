@@ -21,7 +21,11 @@ const PROMPT_MAX_BYTES = 2 * 1024 * 1024;
 /** Transcript head is read in growing steps, never past the last one. */
 const HEAD_STEPS = [64 * 1024, 256 * 1024, 1024 * 1024];
 const MTIME_SLACK_MS = 5_000;
-const MATCH_BEFORE_MS = 5_000;
+// `started` is written (to the second) before claude launches, so a job's transcript cannot
+// begin before it; 1 s of slack only. A wider window lets a job started seconds after an
+// identical one (same cwd and prompt) pick up the earlier job's transcript.
+const MATCH_BEFORE_MS = 1_000;
+const MATCH_END_SLACK_MS = 5_000;
 const MATCH_AFTER_MS = 10 * 60 * 1000;
 /** meta.json is written just before launch; a larger gap to `started` means it belongs to another run. */
 const META_BEFORE_START_MS = 10 * 60 * 1000;
@@ -291,6 +295,8 @@ export async function matchLongjobSession(job: {
   startedAt: number;
   prompt: string;
   finishedAt?: number;
+  /** Session ids already attributed to other jobs: never matched again. */
+  exclude?: ReadonlySet<string>;
 }): Promise<string | null> {
   try {
     if (!job || typeof job.cwd !== "string" || !job.cwd || !Number.isFinite(job.startedAt)) return null;
@@ -301,7 +307,7 @@ export async function matchLongjobSession(job: {
     const lo = job.startedAt - MATCH_BEFORE_MS;
     let hi = job.startedAt + MATCH_AFTER_MS;
     if (job.finishedAt !== undefined && Number.isFinite(job.finishedAt)) {
-      hi = Math.min(hi, job.finishedAt + MATCH_BEFORE_MS);
+      hi = Math.min(hi, job.finishedAt + MATCH_END_SLACK_MS);
     }
 
     const dir = join(claudeProjectsDir(), projectSlug(job.cwd));
@@ -317,6 +323,7 @@ export async function matchLongjobSession(job: {
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
       const id = entry.name.slice(0, -".jsonl".length);
       if (!isSessionId(id)) continue;
+      if (job.exclude?.has(id)) continue;
       const path = join(dir, entry.name);
       let st;
       try {
@@ -519,10 +526,21 @@ async function resolveMatchedSession(
     pending = (async () => {
       const prompt = await readSmallText(join(job.dir, "prompt.md"), PROMPT_MAX_BYTES);
       if (prompt === null) return null;
-      return matchLongjobSession({ cwd, startedAt, prompt, finishedAt });
+      // A transcript belongs to one job: skip those already matched to another job (or to an
+      // earlier run of this name), so identical jobs cannot both show the same session.
+      const exclude = new Set<string>();
+      for (const [otherKey, id] of matchedCache) if (otherKey !== key) exclude.add(id);
+      return matchLongjobSession({ cwd, startedAt, prompt, finishedAt, exclude });
     })()
       .catch(() => null)
       .then((id) => {
+        let taken = false;
+        if (id) for (const [otherKey, other] of matchedCache) if (otherKey !== key && other === id) taken = true;
+        if (id && taken) {
+          // Lost a race with another job for the same transcript: retry later, excluding it.
+          missCache.set(key, now);
+          return null;
+        }
         if (id) {
           matchedCache.set(key, id);
           missCache.delete(key);
