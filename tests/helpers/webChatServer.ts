@@ -10,7 +10,7 @@ const WEB_PORT = Number(process.env.TEST_WEB_PORT);
 const TOKEN = process.env.TEST_WEB_TOKEN!;
 if (!process.cwd().startsWith(process.env.TEST_SCRATCH!)) throw new Error("not in the scratch directory");
 
-const updates: { update_id: number; message: unknown }[] = [];
+const updates: { update_id: number; message?: unknown; callback_query?: unknown }[] = [];
 const api: { method: string; body: any; at: number }[] = [];
 let nextId = 1000;
 let refuse = "";
@@ -27,7 +27,9 @@ const telegram = Bun.serve({
     if (path === "/refuse") { refuse = await req.text(); return new Response("ok"); }
     if (path === "/delay") { delayMs = Number(await req.text()); return new Response("ok"); }
     if (path === "/incoming") {
-      updates.push({ update_id: updates.length + 1, message: { message_id: nextId++, date: Math.floor(Date.now() / 1000), ...((await req.json()) as object) } });
+      const sent = (await req.json()) as { callback_query?: unknown };
+      if (sent.callback_query) updates.push({ update_id: updates.length + 1, callback_query: sent.callback_query });
+      else updates.push({ update_id: updates.length + 1, message: { message_id: nextId++, date: Math.floor(Date.now() / 1000), ...sent } });
       return new Response("ok");
     }
     // The Bot API.
@@ -49,6 +51,7 @@ const telegram = Bun.serve({
     if (method === "getFile") return Response.json({ ok: true, result: { file_path: "voice.oga" } });
     if (method === "getChatMember") return Response.json({ ok: true, result: { status: "creator", user: { id: body.user_id, first_name: "Olive", username: "olive" } } });
     if (method === "sendMessage") return Response.json({ ok: true, result: { message_id: nextId++, chat: { id: body.chat_id }, text: body.text } });
+    if (method === "sendRichMessage") return Response.json({ ok: true, result: { message_id: nextId++, chat: { id: body.chat_id }, rich_message: { blocks: [] } } });
     return Response.json({ ok: true, result: true });
   },
 });

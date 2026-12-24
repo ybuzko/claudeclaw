@@ -19,6 +19,7 @@ import { extname, join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
 import { extractTopicNameEvents, isForumServiceMessage, learnTopicNameEvents } from "../topicNames";
+import { cutText, escapeRichText, htmlToPlain, richMessageText, splitTelegramHtml, tidyAroundDirectives, toRichChunks, type RichChunk } from "../telegramMarkdown";
 import type { SendHooks, SendTarget } from "../ui/services/topicSend";
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
@@ -68,13 +69,13 @@ function markdownToTelegramHtml(text: string): string {
   // 11. Restore inline code with HTML tags
   for (let i = 0; i < inlineCodes.length; i++) {
     const escaped = inlineCodes[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    text = text.replace(`\x00IC${i}\x00`, `<code>${escaped}</code>`);
+    text = text.replace(`\x00IC${i}\x00`, () => `<code>${escaped}</code>`);
   }
 
   // 12. Restore code blocks with HTML tags
   for (let i = 0; i < codeBlocks.length; i++) {
     const escaped = codeBlocks[i].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    text = text.replace(`\x00CB${i}\x00`, `<pre><code>${escaped}</code></pre>`);
+    text = text.replace(`\x00CB${i}\x00`, () => `<pre><code>${escaped}</code></pre>`);
   }
 
   return text;
@@ -107,6 +108,7 @@ interface TelegramMessage {
     from?: TelegramUser;
     text?: string;
     caption?: string;
+    rich_message?: TelegramRichMessage;
     /** Inside a forum topic, a message that replies to nothing still "replies" to the
      *  topic's creation service message; this carries the topic's ORIGINAL name. */
     forum_topic_created?: { name?: string; icon_color?: number; icon_custom_emoji_id?: string };
@@ -125,6 +127,8 @@ interface TelegramMessage {
   general_forum_topic_unhidden?: Record<string, never>;
   text?: string;
   caption?: string;
+  /** Rich messages (the bot's own replies, when forwarded or replied to) carry this instead of text. */
+  rich_message?: TelegramRichMessage;
   photo?: TelegramPhotoSize[];
   document?: TelegramDocument;
   voice?: TelegramVoice;
@@ -143,6 +147,10 @@ interface TelegramMessage {
     offset: number;
     length: number;
   }>;
+}
+
+interface TelegramRichMessage {
+  blocks?: unknown[];
 }
 
 interface TelegramPhotoSize {
@@ -279,6 +287,9 @@ function getMessageTextAndEntities(message: TelegramMessage): {
       entities: message.caption_entities,
     };
   }
+
+  const rich = richMessageText(message.rich_message);
+  if (rich) return { text: normalizeTelegramText(rich), entities: [] };
 
   return { text: "", entities: [] };
 }
@@ -449,29 +460,76 @@ async function fetchUsageQuota(): Promise<UsageQuota | null> {
   }
 }
 
+/** A Bot API call that failed. Status 0 means no answer arrived (network error or timeout). */
+class TelegramApiError extends Error {
+  constructor(
+    readonly method: string,
+    readonly status: number,
+    readonly description: string,
+    readonly retryAfter?: number,
+    message = `Telegram API ${method}: ${status}${description ? ` — ${description}` : ""}`,
+  ) {
+    super(message);
+  }
+
+  /** Flood control, or Telegram unreachable: sending something else would not help. */
+  get transient(): boolean {
+    return this.status === 0 || this.status === 429 || this.status >= 500;
+  }
+
+  get notModified(): boolean {
+    return /message is not modified/i.test(this.description);
+  }
+
+  /** The message to edit was deleted or can no longer be edited. */
+  get editTargetGone(): boolean {
+    return /message to edit not found|message can't be edited|MESSAGE_ID_INVALID/i.test(this.description);
+  }
+
+  /** Telegram refused the content; the same text may pass in a simpler format. */
+  get contentRejected(): boolean {
+    if (this.status === 404) return /method not found|^not found$/i.test(this.description);
+    return this.status === 400 && !this.notModified && !this.editTargetGone &&
+      !/chat not found|thread not found|TOPIC_|not enough rights|have no rights|CHAT_|PEER_ID|upgraded to a supergroup|BUTTON_|reply markup/i.test(this.description);
+  }
+}
+
 async function callApi<T>(token: string, method: string, body?: Record<string, unknown>): Promise<T> {
   // Add 15s buffer on top of Telegram's own long-poll timeout (default 30s)
   const telegramTimeout = (body?.timeout as number | undefined) ?? 0;
   const httpTimeout = Math.max(30_000, (telegramTimeout + 15) * 1000);
-  const res = await fetch(`${API_BASE}${token}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(httpTimeout),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(httpTimeout),
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new TelegramApiError(method, 0, reason, undefined, `Telegram API ${method}: ${reason}`);
+  }
   if (!res.ok) {
-    let detail = "";
+    let description = "";
+    let retryAfter: number | undefined;
     try {
       const err = (await res.json()) as { description?: string; parameters?: { retry_after?: number } };
-      detail = err.description ? ` — ${err.description}` : "";
-      const retryAfter = err.parameters?.retry_after;
-      if (res.status === 429 && typeof retryAfter === "number" && typeof body?.chat_id === "number") {
-        noteChatCooldown(body.chat_id as number, retryAfter);
+      description = err.description ?? "";
+      if (typeof err.parameters?.retry_after === "number") retryAfter = err.parameters.retry_after;
+      if (res.status === 429 && retryAfter !== undefined && typeof body?.chat_id === "number") {
+        noteChatCooldown(body.chat_id, retryAfter);
       }
     } catch {}
-    throw new Error(`Telegram API ${method}: ${res.status} ${res.statusText}${detail}`);
+    throw new TelegramApiError(method, res.status, description, retryAfter,
+      `Telegram API ${method}: ${res.status} ${res.statusText}${description ? ` — ${description}` : ""}`);
   }
-  return (await res.json()) as T;
+  try {
+    return (await res.json()) as T;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new TelegramApiError(method, 0, reason, undefined, `Telegram API ${method}: ${reason}`);
+  }
 }
 
 // Per-chat flood-control cooldowns. Telegram answers 429 with retry_after when a chat's
@@ -511,8 +569,7 @@ function normalizeReaction(emoji: string): string | null {
   return ALLOWED_REACTIONS.has(e) ? e : null;
 }
 
-// Telegram's per-message character limit. editMessageText cannot exceed it and has
-// no multi-message form, so anything longer has to be sent, not edited.
+// Telegram's character limit for plain and HTML messages. Rich messages have their own (RICH_LIMITS).
 const TELEGRAM_MAX_LEN = 4096;
 
 // While a message sent from the web page is handled: what the bot says about it outside the
@@ -521,26 +578,129 @@ const webTurn = new AsyncLocalStorage<{ hooks: SendHooks | null }>();
 
 async function sendMessage(token: string, chatId: number, text: string, threadId?: number): Promise<void> {
   webTurn.getStore()?.hooks?.onNotice(text);
-  const normalized = normalizeTelegramText(text).replace(/\[react:[^\]\r\n]+\]/gi, "");
-  const html = markdownToTelegramHtml(normalized);
-  const MAX_LEN = TELEGRAM_MAX_LEN;
-  for (let i = 0; i < html.length; i += MAX_LEN) {
-    try {
-      await callApi(token, "sendMessage", {
-        chat_id: chatId,
-        text: html.slice(i, i + MAX_LEN),
-        parse_mode: "HTML",
-        ...(threadId ? { message_thread_id: threadId } : {}),
-      });
-    } catch {
-      // Fallback to plain text if HTML parsing fails
-      await callApi(token, "sendMessage", {
-        chat_id: chatId,
-        text: normalized.slice(i, i + MAX_LEN),
-        ...(threadId ? { message_thread_id: threadId } : {}),
-      });
+  await postReply({ token, chatId, threadId }, text);
+}
+
+interface ReplyTarget {
+  token: string;
+  chatId: number;
+  threadId?: number;
+  /** Put the first message here instead of sending a new one (the streaming preview). */
+  editMessageId?: number;
+  /** Goes on the last message. */
+  replyMarkup?: Record<string, unknown>;
+}
+
+/**
+ * Posts agent text: rich Markdown, in as many messages as Telegram's limits need. A message whose
+ * format Telegram refuses goes out as HTML instead. Returns the last message's rich Markdown, or
+ * null when it did not go out that way. Throws when Telegram cannot be reached or refuses for any
+ * other reason; what was not sent by then stays unsent.
+ */
+async function postReply(target: ReplyTarget, text: string): Promise<string | null> {
+  const clean = text.replace(/\[react:[^\]\r\n]+\]/gi, "");
+  if (!clean.trim()) return null;
+  const { chatId, threadId, replyMarkup } = target;
+  const where = `${chatId}${threadId ? `/${threadId}` : ""}`;
+  let editMessageId = target.editMessageId;
+
+  const post = async (content: Record<string, unknown>, isLast: boolean): Promise<void> => {
+    const markup = isLast && replyMarkup ? { reply_markup: replyMarkup } : {};
+    if (editMessageId !== undefined) {
+      try {
+        await callWhenAllowed(target.token, "editMessageText", { chat_id: chatId, message_id: editMessageId, ...content, ...markup });
+        editMessageId = undefined;
+        return;
+      } catch (err) {
+        if (err instanceof TelegramApiError && err.notModified) { editMessageId = undefined; return; }
+        if (!(err instanceof TelegramApiError && err.editTargetGone)) throw err;
+        editMessageId = undefined; // post it as a new message
+      }
+    }
+    await callWhenAllowed(target.token, content.rich_message ? "sendRichMessage" : "sendMessage", {
+      chat_id: chatId,
+      ...content,
+      ...markup,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+    });
+  };
+  // Plain text is cut by code point; half the limit holds however Telegram counts characters like emoji.
+  const PLAIN_MAX = TELEGRAM_MAX_LEN / 2;
+  /** Rethrows everything but a refusal of the content, which it logs (never with the text). */
+  const refused = (err: unknown, next: string): void => {
+    if (!(err instanceof TelegramApiError && err.contentRejected)) throw err;
+    console.warn(`[Telegram] ${err.method} refused in chat ${where}: ${err.description}; sending as ${next}`);
+  };
+
+  let chunks: RichChunk[] = [];
+  try {
+    chunks = toRichChunks(clean);
+  } catch (err) {
+    console.error(`[Telegram] could not convert a reply for chat ${where}: ${err instanceof Error ? err.message : err}; sending as HTML`);
+  }
+  if (chunks.length === 0) chunks = [{ markdown: "", source: clean }];
+
+  let lastRich: string | null = null;
+  for (const [i, chunk] of chunks.entries()) {
+    const isLast = i === chunks.length - 1;
+    if (chunk.markdown) {
+      try {
+        await post({ rich_message: { markdown: chunk.markdown } }, isLast);
+        lastRich = chunk.markdown;
+        continue;
+      } catch (err) {
+        refused(err, "HTML");
+      }
+    }
+    lastRich = null;
+    let pieces = splitTelegramHtml(markdownToTelegramHtml(normalizeTelegramText(chunk.source)), TELEGRAM_MAX_LEN);
+    let html = true;
+    if (pieces.length === 0) {
+      // Nothing visible is left as HTML, e.g. an empty code block: show the source.
+      html = false;
+      pieces = cutText(chunk.source, PLAIN_MAX);
+    }
+    for (const [k, piece] of pieces.entries()) {
+      const lastPiece = isLast && k === pieces.length - 1;
+      if (html) {
+        try {
+          await post({ text: piece, parse_mode: "HTML" }, lastPiece);
+          continue;
+        } catch (err) {
+          refused(err, "plain text");
+        }
+      }
+      const plain = html ? cutText(htmlToPlain(piece), PLAIN_MAX) : [piece];
+      for (const [n, part] of plain.entries()) await post({ text: part }, lastPiece && n === plain.length - 1);
     }
   }
+  return lastRich;
+}
+
+/**
+ * callApi for a finished reply. A call refused by flood control is repeated once, after the wait
+ * Telegram asks for. So is an edit that got lost on the way; a lost send may have arrived, and
+ * repeating it could post the reply twice.
+ */
+async function callWhenAllowed(token: string, method: string, body: Record<string, unknown>): Promise<void> {
+  try {
+    await callApi(token, method, body);
+  } catch (err) {
+    if (!(err instanceof TelegramApiError && err.transient)) throw err;
+    const wait = err.status === 429 ? err.retryAfter : method === "editMessageText" ? 1 : undefined;
+    if (wait === undefined) throw err;
+    await Bun.sleep(wait * 1000);
+    await callApi(token, method, body);
+  }
+}
+
+/** Tells the chat about a failure, unless the failure is that Telegram is not taking messages. */
+async function sendErrorNotice(token: string, chatId: number, err: unknown, text: string, threadId?: number): Promise<void> {
+  if (err instanceof TelegramApiError && err.transient) {
+    console.error(`[Telegram] not delivered in chat ${chatId}${threadId ? `/${threadId}` : ""}: ${err.message}`);
+    return;
+  }
+  await sendMessage(token, chatId, text, threadId);
 }
 
 async function sendTyping(token: string, chatId: number, threadId?: number): Promise<void> {
@@ -690,12 +850,12 @@ const MODEL_FABLE_IDS = ["claude-fable-5-2", "claude-fable-5-1"];
  * On subsequent chunks (throttled): edit that message with accumulated plain text.
  * In verbose mode, tool call/result lines appear above the text response.
  */
-function makeStreamCallback(
+export function makeStreamCallback(
   token: string,
   chatId: number,
   threadId: number | undefined,
   options: { intervalMs?: number; verbose?: boolean } = {}
-): { onChunk: (text: string) => void; onToolEvent: (line: string) => void; waitForStreamMsg: () => Promise<{ msgId: number | null; hadToolLines: boolean }> } {
+): { onChunk: (text: string) => void; onToolEvent: (line: string) => void; waitForStreamMsg: () => Promise<number | null> } {
   // Groups share a ~20 actions/min budget across sends, edits and typing; a 500ms edit
   // cadence blows through it and starves the typing indicator. DMs allow ~1/s.
   const { intervalMs = chatId < 0 ? 3000 : 1000, verbose = false } = options;
@@ -706,6 +866,8 @@ function makeStreamCallback(
   let streamMsgId: number | null = null;
   let initPromise: Promise<void> | null = null;
   let finalized = false;
+  // Edits on their way to Telegram. One that lands after the final reply would overwrite it.
+  const pendingEdits = new Set<Promise<unknown>>();
 
   const getDisplay = () => {
     const MAX_TOOL_LINES = 8;
@@ -737,14 +899,16 @@ function makeStreamCallback(
     }
     if (!display) return;
     if (isChatCoolingDown(chatId)) return;
-    callApi(token, "editMessageText", {
+    const edit: Promise<unknown> = callApi(token, "editMessageText", {
       chat_id: chatId,
       message_id: streamMsgId,
       text: display.slice(0, 4096),
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => pendingEdits.delete(edit));
+    pendingEdits.add(edit);
   };
 
   const flush = async () => {
+    if (finalized) return;
     const display = verbose ? getDisplay() : textAcc;
     if (!display) return;
     lastSentAt = Date.now();
@@ -776,6 +940,7 @@ function makeStreamCallback(
   };
 
   const onChunk = (text: string) => {
+    if (finalized) return;
     textAcc += text;
     const now = Date.now();
     if (now - lastSentAt >= intervalMs) {
@@ -787,7 +952,7 @@ function makeStreamCallback(
   };
 
   const onToolEvent = (line: string) => {
-    if (!verbose) return;
+    if (!verbose || finalized) return;
     toolLines.push(line);
     // Use same throttle logic as onChunk to avoid spamming the API
     const now = Date.now();
@@ -799,11 +964,13 @@ function makeStreamCallback(
     }
   };
 
-  const waitForStreamMsg = async (): Promise<{ msgId: number | null; hadToolLines: boolean }> => {
+  /** Ends the preview: resolves with its message id once every edit already sent has settled. */
+  const waitForStreamMsg = async (): Promise<number | null> => {
+    finalized = true;
     if (timer) { clearTimeout(timer); timer = null; }
     if (initPromise) await initPromise;
-    finalized = true;
-    return { msgId: streamMsgId, hadToolLines: toolLines.length > 0 };
+    await Promise.all(pendingEdits);
+    return streamMsgId;
   };
 
   return { onChunk, onToolEvent, waitForStreamMsg };
@@ -811,15 +978,11 @@ function makeStreamCallback(
 
 function extractReactionDirective(text: string): { cleanedText: string; reactionEmoji: string | null } {
   let reactionEmoji: string | null = null;
-  const cleanedText = text
-    .replace(/\[react:([^\]\r\n]+)\]/gi, (_match, raw) => {
-      const candidate = String(raw).trim();
-      if (!reactionEmoji && candidate) reactionEmoji = candidate;
-      return "";
-    })
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const cleanedText = tidyAroundDirectives(text.replace(/\[react:([^\]\r\n]+)\]/gi, (_match, raw) => {
+    const candidate = String(raw).trim();
+    if (!reactionEmoji && candidate) reactionEmoji = candidate;
+    return "";
+  }));
   return { cleanedText, reactionEmoji };
 }
 
@@ -828,15 +991,11 @@ function extractSendFileDirectives(text: string): {
   filePaths: string[];
 } {
   const filePaths: string[] = [];
-  const cleanedText = text
-    .replace(/\[send-file:([^\]\r\n]+)\]/gi, (_match, raw) => {
-      const candidate = String(raw).trim();
-      if (candidate) filePaths.push(candidate);
-      return "";
-    })
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const cleanedText = tidyAroundDirectives(text.replace(/\[send-file:([^\]\r\n]+)\]/gi, (_match, raw) => {
+    const candidate = String(raw).trim();
+    if (candidate) filePaths.push(candidate);
+    return "";
+  }));
   return { cleanedText, filePaths };
 }
 
@@ -845,15 +1004,11 @@ function extractSendVideoDirectives(text: string): {
   videoPaths: string[];
 } {
   const videoPaths: string[] = [];
-  const cleanedText = text
-    .replace(/\[send-video:([^\]\r\n]+)\]/gi, (_match, raw) => {
-      const candidate = String(raw).trim();
-      if (candidate) videoPaths.push(candidate);
-      return "";
-    })
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const cleanedText = tidyAroundDirectives(text.replace(/\[send-video:([^\]\r\n]+)\]/gi, (_match, raw) => {
+    const candidate = String(raw).trim();
+    if (candidate) videoPaths.push(candidate);
+    return "";
+  }));
   return { cleanedText, videoPaths };
 }
 
@@ -861,15 +1016,11 @@ const VOICE_DIRECTIVE_RE = /\[voice:(\/[^\]\r\n]+)\]/gi;
 
 function extractVoiceDirectives(text: string): { cleanedText: string; voicePaths: string[] } {
   const voicePaths: string[] = [];
-  const cleanedText = text
-    .replace(VOICE_DIRECTIVE_RE, (_match, path) => {
-      const p = String(path).trim();
-      if (p && existsSync(p)) voicePaths.push(p);
-      return "";
-    })
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const cleanedText = tidyAroundDirectives(text.replace(VOICE_DIRECTIVE_RE, (_match, path) => {
+    const p = String(path).trim();
+    if (p && existsSync(p)) voicePaths.push(p);
+    return "";
+  }));
   return { cleanedText, voicePaths };
 }
 
@@ -911,19 +1062,15 @@ async function sendReaction(token: string, chatId: number, messageId: number, em
  */
 function extractButtonsDirective(text: string): { cleanedText: string; buttonRows: string[][] | null } {
   let buttonRows: string[][] | null = null;
-  const cleanedText = text
-    .replace(/\[buttons:([^\]]+)\]/gi, (_match, raw) => {
-      const rows = String(raw)
-        .trim()
-        .split(/\r?\n/)
-        .map((row) => row.split("|").map((label) => label.trim()).filter(Boolean))
-        .filter((row) => row.length > 0);
-      if (rows.length > 0) buttonRows = rows;
-      return "";
-    })
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const cleanedText = tidyAroundDirectives(text.replace(/\[buttons:([^\]]+)\]/gi, (_match, raw) => {
+    const rows = String(raw)
+      .trim()
+      .split(/\r?\n/)
+      .map((row) => row.split("|").map((label) => label.trim()).filter(Boolean))
+      .filter((row) => row.length > 0);
+    if (rows.length > 0) buttonRows = rows;
+    return "";
+  }));
   return { cleanedText, buttonRows };
 }
 
@@ -931,7 +1078,12 @@ function extractButtonsDirective(text: string): { cleanedText: string; buttonRow
 // IDs are never recycled within a process lifetime — the counter is strictly monotonic.
 // Entries carry a creation timestamp so we can evict stale ones; otherwise a long-running
 // daemon would accumulate every button label ever generated and leak memory unbounded.
-type ButtonEntry = { label: string; createdAt: number };
+type ButtonEntry = {
+  label: string;
+  createdAt: number;
+  /** Rich Markdown of the message the button is on. Telegram returns parsed blocks, not the source. */
+  markdown?: string;
+};
 const buttonLabelMap = new Map<string, ButtonEntry>();
 let _buttonCounter = 0;
 const BUTTON_TTL_MS = 24 * 60 * 60 * 1000; // 24h is well past any reasonable user dwell
@@ -983,33 +1135,14 @@ async function sendMessageWithButtons(
   threadId?: number
 ): Promise<void> {
   const body = text.trim() || "\u200B"; // zero-width space when text is empty (buttons-only)
-  const normalized = normalizeTelegramText(body).replace(/\[react:[^\]\r\n]+\]/gi, "");
-  const html = markdownToTelegramHtml(normalized);
   const inline_keyboard = buttonRows.map((row) =>
     row.map((label) => ({ text: label, callback_data: makeButtonId(label) }))
   );
-  const MAX_LEN = 4096;
-  // Send all chunks except the last without buttons; attach buttons only to the final chunk.
-  for (let i = 0; i < html.length; i += MAX_LEN) {
-    const isLast = i + MAX_LEN >= html.length;
-    const replyMarkup = isLast ? { inline_keyboard } : undefined;
-    try {
-      await callApi(token, "sendMessage", {
-        chat_id: chatId,
-        text: html.slice(i, i + MAX_LEN),
-        parse_mode: "HTML",
-        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-        ...(threadId ? { message_thread_id: threadId } : {}),
-      });
-    } catch {
-      // Fallback to plain text if HTML parse fails
-      await callApi(token, "sendMessage", {
-        chat_id: chatId,
-        text: normalized.slice(i, i + MAX_LEN),
-        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-        ...(threadId ? { message_thread_id: threadId } : {}),
-      });
-    }
+  const markdown = await postReply({ token, chatId, threadId, replyMarkup: { inline_keyboard } }, body);
+  if (markdown === null) return;
+  for (const { callback_data } of inline_keyboard.flat()) {
+    const entry = buttonLabelMap.get(callback_data.slice("btn:".length));
+    if (entry) entry.markdown = markdown;
   }
 }
 
@@ -1815,7 +1948,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
         await sendMessage(config.token, chatId, result.stdout || "(empty response)", threadId);
       }
     } catch (err) {
-      await sendMessage(config.token, chatId, `Fork error: ${err instanceof Error ? err.message : String(err)}`, threadId);
+      await sendErrorNotice(config.token, chatId, err, `Fork error: ${err instanceof Error ? err.message : String(err)}`, threadId);
     } finally {
       clearInterval(typingInterval);
     }
@@ -2037,7 +2170,8 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     // Include the message being replied to / quoted so Claude has the context.
     // Telegram puts the full original in reply_to_message; quote.text holds the
     // specific highlighted excerpt when the user quotes only part of a message.
-    const repliedText = message.reply_to_message?.text ?? message.reply_to_message?.caption;
+    const repliedText = message.reply_to_message?.text ?? message.reply_to_message?.caption
+      ?? richMessageText(message.reply_to_message?.rich_message);
     const quotedExcerpt = message.quote?.text;
     if (quotedExcerpt || repliedText) {
       const fromBot = botId != null && message.reply_to_message?.from?.id === botId;
@@ -2125,16 +2259,13 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     const modelOverride = chatModels.get(modelKey(chatId, threadId));
     let result;
     let streamMsgId: number | null = null;
-    let hadToolLines = false;
     if (busy && !queueEnabledTopics.has(modelKey(chatId, threadId))) {
       await sendMessage(config.token, chatId, BUSY_NOTICE, threadId);
       return;
     } else {
       const stream = makeStreamCallback(config.token, chatId, threadId, { verbose });
       result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride, () => web?.hooks.onState("working"));
-      const streamResult = await stream.waitForStreamMsg();
-      streamMsgId = streamResult.msgId;
-      hadToolLines = streamResult.hadToolLines;
+      streamMsgId = await stream.waitForStreamMsg();
     }
 
     if (result.exitCode !== 0) {
@@ -2144,9 +2275,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
         : `Error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown error"}`;
       web?.hooks.onState("failed", errorMsg);
       if (streamMsgId) {
-        await callApi(config.token, "editMessageText", {
-          chat_id: chatId, message_id: streamMsgId, text: errorMsg,
-        }).catch(() => sendMessage(config.token, chatId, errorMsg, threadId));
+        await postReply({ token: config.token, chatId, threadId, editMessageId: streamMsgId }, errorMsg);
       } else {
         await sendMessage(config.token, chatId, errorMsg, threadId);
       }
@@ -2189,38 +2318,8 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
             chat_id: chatId, message_id: streamMsgId,
           }).catch(() => {});
         } else {
-          // Normal text response: edit stream with final formatted HTML.
-          // editStream() already set the message to the correct plain text, so if
-          // all edits fail ("message is not modified") do NOT send a new message —
-          // the user already sees the correct content and a sendMessage would duplicate.
-          const finalText = cleanedText || "(empty response)";
-          const html = markdownToTelegramHtml(normalizeTelegramText(finalText));
-          // editMessageText carries a hard 4096-char cap and cannot span messages,
-          // so the .slice() below silently DROPS everything past 4096 — long answers
-          // arrive cut off mid-sentence. sendMessage() chunks correctly, so for
-          // oversized replies delete the preview and send the whole thing instead.
-          if (html.length > TELEGRAM_MAX_LEN || finalText.length > TELEGRAM_MAX_LEN) {
-            await callApi(config.token, "deleteMessage", {
-              chat_id: chatId, message_id: streamMsgId,
-            }).catch(() => {});
-            await sendMessage(config.token, chatId, finalText, threadId);
-          } else {
-          await callApi(config.token, "editMessageText", {
-            chat_id: chatId, message_id: streamMsgId,
-            text: html.slice(0, 4096), parse_mode: "HTML",
-          }).catch(() => callApi(config.token, "editMessageText", {
-            chat_id: chatId, message_id: streamMsgId,
-            text: finalText.slice(0, 4096),
-          }).catch(() => {
-            // If all edits fail and the stream message has tool output (verbose),
-            // send the final response as a new message. But if there were no tool
-            // lines, the stream message already shows the correct text — "not
-            // modified" just means it's already right, so don't send a duplicate.
-            if (verbose && hadToolLines) {
-              return sendMessage(config.token, chatId, finalText, threadId);
-            }
-          }));
-          }
+          // Normal text response: the preview becomes the finished reply.
+          await postReply({ token: config.token, chatId, threadId, editMessageId: streamMsgId }, cleanedText || "(empty response)");
         }
       } else if (cleanedText) {
         await sendMessage(config.token, chatId, cleanedText, threadId);
@@ -2249,7 +2348,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error(`[Telegram] Error for ${label}: ${errMsg}`);
     web?.hooks.onState("failed", `Error: ${errMsg}`);
-    await sendMessage(config.token, chatId, `Error: ${errMsg}`, threadId);
+    await sendErrorNotice(config.token, chatId, err, `Error: ${errMsg}`, threadId);
     await finalizeReactions(ERROR_REACTION);
   } finally {
     clearInterval(typingInterval);
@@ -2288,7 +2387,7 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       answerText = action === "yes" && result.ok ? "✅ Đã gửi!" : result.ok ? "❌ Dismissed" : "⚠️ Not found";
       if (query.message) {
         const statusLine = action === "yes" ? "\n\n✅ Sent" : "\n\n❌ Dismissed";
-        const newText = (query.message.text ?? "").replace(/\n\nReply:.*$/s, statusLine);
+        const newText = getMessageTextAndEntities(query.message).text.replace(/\n\nReply:.*$/s, statusLine);
         await callApi(config.token, "editMessageText", {
           chat_id: query.message.chat.id,
           message_id: query.message.message_id,
@@ -2327,17 +2426,25 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       text: label,
     }).catch(() => {});
 
+    const markdown = buttonLabelMap.get(btnId)?.markdown;
     // Free the entry as soon as it's been consumed; buttons are one-shot.
     buttonLabelMap.delete(btnId);
 
     // Edit original message to mark the selected button visually
     if (query.message) {
-      const originalText = query.message.text ?? "";
-      await callApi(config.token, "editMessageText", {
-        chat_id: query.message.chat.id,
-        message_id: query.message.message_id,
-        text: `${originalText}\n\n› ${label}`,
-      }).catch(() => {});
+      const pressed = { chat_id: query.message.chat.id, message_id: query.message.message_id };
+      if (query.message.text !== undefined) {
+        await callApi(config.token, "editMessageText", { ...pressed, text: `${query.message.text}\n\n› ${label}` }).catch(() => {});
+      } else {
+        const marked = markdown === undefined
+          ? Promise.reject(new Error("source unknown"))
+          : callApi(config.token, "editMessageText", { ...pressed, rich_message: { markdown: `${markdown}\n\n› ${escapeRichText(label)}` } });
+        // No room for the label, say: only take the buttons away.
+        await marked.catch((err) => {
+          if (err instanceof TelegramApiError && err.transient) return;
+          return callApi(config.token, "editMessageReplyMarkup", pressed).catch(() => {});
+        });
+      }
     }
 
     // Inject button press as a new user message to the running Claude session
@@ -2373,7 +2480,7 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      await sendMessage(config.token, chatId, `Error: ${errMsg}`, threadId);
+      await sendErrorNotice(config.token, chatId, err, `Error: ${errMsg}`, threadId);
     }
     return;
   }
@@ -2528,7 +2635,7 @@ async function poll(generation: number): Promise<void> {
 // --- Exports ---
 
 /** Send a message to a specific chat (used by heartbeat forwarding) */
-export { sendMessage };
+export { sendMessage, sendMessageWithButtons, postReply };
 
 /** Pure helper exported for testing */
 export { extractSendVideoDirectives };

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { MAX_USER_TEXT_CHARS } from "../src/prompt-safety";
-import { CHAT_ID, OWNER_ID, startWebChat, topicKey, until, type WebChat } from "./helpers/webChat";
+import { CHAT_ID, OWNER_ID, startWebChat, topicKey, postsOf, until, type WebChat } from "./helpers/webChat";
 
 /** A person's message: up to 20,000 characters arrive whole, anything longer is refused. */
 
@@ -34,7 +34,7 @@ describe("message length limit (fake Telegram, fake claude)", () => {
   afterEach(async () => { await chat.stop(); });
 
   const messages = async () => (await chat.get(`/api/topics/messages?key=${encodeURIComponent(KEY)}`)).body;
-  const posts = async () => (await chat.calls("sendMessage")).map((c) => c.body);
+  const posts = async () => postsOf(chat);
   const incoming = (text: string) =>
     chat.control("incoming", { text, chat: { id: CHAT_ID, type: "supergroup" }, message_thread_id: 7, from: { id: OWNER_ID, first_name: "Olive", username: "olive" } });
 
