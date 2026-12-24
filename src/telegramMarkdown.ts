@@ -22,8 +22,8 @@ export const RICH_LIMITS = { size: 32_768, blocks: 500, columns: 20 };
 const COST = { block: 4, format: 8, link: 16, label: 16, row: 4, cell: 4 };
 export type RichLimits = typeof RICH_LIMITS;
 
-/** Containers nested deeper than this are shown as text: Telegram allows 16 levels, formatting included. */
-const MAX_DEPTH = 12;
+/** Telegram refuses lists and quotes nested deeper than this; further markers are shown as text. */
+const MAX_DEPTH = 16;
 
 type Inline =
   | { t: "text"; v: string }

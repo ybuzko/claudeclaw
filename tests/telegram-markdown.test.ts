@@ -83,6 +83,11 @@ describe("formatting", () => {
     expect(md("1. a\n   text\n2. b")).toBe("1. a\\\n   text\n2. b");
   });
 
+  test("nesting goes as deep as Telegram allows", () => {
+    expect(md("> ".repeat(16) + "x")).toBe("> ".repeat(16) + "x");
+    expect(md("> ".repeat(17) + "x")).toBe("> ".repeat(16) + "&gt; x");
+  });
+
   test("tables: right after a paragraph, pipes in code, uneven rows, line breaks", () => {
     expect(md("para\n| a | b |\n|:--|--:|\n| `x \\| y` | **c** |\n| $1 |\nafter")).toBe(
       "para\n\n| a | b |\n| :--- | ---: |\n| <code>x&#31;&#124;&#31;y</code> | <b>c</b> |\n| \\$1 |  |\n\nafter");
