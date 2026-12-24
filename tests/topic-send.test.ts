@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { _resetTopicSendsForTests, listTopicSends, MAX_SEND_CHARS, sendToTopic, type DeliverMessage, type SendDeps } from "../src/ui/services/topicSend";
 import { cleanUserPrompt } from "../src/ui/services/chatClean";
-import { arrive, CHAT_ID, line, OWNER_ID, startWebChat, topicKey, until, WEB_TOKEN, type WebChat } from "./helpers/webChat";
+import { arrive, CHAT_ID, line, OWNER_ID, startWebChat, topicKey, postsOf, until, WEB_TOKEN, type WebChat } from "./helpers/webChat";
 
 /** Messages from the web page into a Telegram topic. */
 
@@ -83,7 +83,7 @@ describe("web server + Telegram handler (fake Telegram, fake claude)", () => {
   const messages = async (thread = 7) => (await chat.get(`/api/topics/messages?key=${encodeURIComponent(topicKey(thread))}`)).body;
   const state = async (id: string) => (await messages()).sends.find((s: any) => s.id === id);
   const reached = (id: string, want: string) => until(want, async () => { const s = await state(id); return s?.state === want && s; });
-  const posts = async () => (await chat.calls("sendMessage")).map((c) => c.body);
+  const posts = async () => postsOf(chat);
   const incoming = (text: string, over: object = {}) =>
     chat.control("incoming", { text, chat: { id: CHAT_ID, type: "supergroup" }, message_thread_id: 7, from: { id: OWNER_ID, first_name: "Olive", username: "olive" }, ...over });
 
@@ -97,7 +97,7 @@ describe("web server + Telegram handler (fake Telegram, fake claude)", () => {
     const [mirror, ...rest] = await posts();
     expect(mirror).toEqual({ chat_id: CHAT_ID, message_thread_id: 7, text: "🖥 olive · from the web\nwhat is <b>new</b> *here*?" });
     expect(rest.filter((p) => p.text.includes("echo: ")).length).toBeLessThanOrEqual(1);
-    const everything = (await chat.calls()).filter((c) => /sendMessage|editMessageText/.test(c.method)).map((c) => c.body);
+    const everything = (await chat.calls()).filter((c) => /sendMessage|sendRichMessage|editMessageText/.test(c.method)).map((c) => ({ ...c.body, text: c.body.text ?? c.body.rich_message.markdown }));
     expect(everything.some((p) => p.text.includes("echo: ") && p.chat_id === CHAT_ID)).toBe(true);
     // Same session as before, and one run only: the bot's own post did not come back as a message.
     expect(chat.prompts().length).toBe(1);

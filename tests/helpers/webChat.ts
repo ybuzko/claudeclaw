@@ -132,6 +132,13 @@ export async function startWebChat(opts: { topics: SeedTopic[]; port?: number; e
   };
 }
 
+/** What the bot posted as new messages, plain or rich, with the wording under `text` either way. */
+export async function postsOf(chat: WebChat): Promise<any[]> {
+  return (await chat.calls())
+    .filter((c) => c.method === "sendMessage" || c.method === "sendRichMessage")
+    .map((c) => ({ ...c.body, text: c.body.text ?? c.body.rich_message.markdown }));
+}
+
 /** Appends lines to a transcript, as a message arriving in a topic would. */
 export function arrive(chat: WebChat, thread: number, text: string): void {
   appendFileSync(chat.transcript(thread), text);
