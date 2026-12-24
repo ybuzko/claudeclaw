@@ -719,7 +719,7 @@ function sizeOf(b: Block): Size {
     case "hr": return { chars: 1, blocks: 1 };
     case "code": return { chars: codePoints(b.text) + 1, blocks: 1 };
     case "table": return { chars: [b.header, ...b.rows].reduce((n, r) => n + rowChars(r), 0), blocks: 2 + b.rows.length };
-    case "quote": return add({ chars: 1, blocks: 1 }, sizeOfAll(b.blocks));
+    case "quote": return containerSize(b.blocks, 1);
     case "list": return b.items.reduce((s, it) => add(s, itemSize(it)), { chars: 0, blocks: 1 });
     default: return { chars: inlineChars(b.c) + 1, blocks: 1 };
   }
@@ -727,11 +727,12 @@ function sizeOf(b: Block): Size {
 const add = (a: Size, b: Size): Size => ({ chars: a.chars + b.chars, blocks: a.blocks + b.blocks });
 const sizeOfAll = (blocks: Block[]) => blocks.reduce((s, b) => add(s, sizeOf(b)), { chars: 0, blocks: 0 });
 const rowChars = (row: Inline[][]) => row.reduce((n, c) => n + inlineChars(c) + 1, 0);
-/** Telegram counts an item and its leading paragraph as one block. */
-function itemSize(it: ListItem): Size {
-  const s = sizeOfAll(it.blocks);
-  return { chars: s.chars + 12, blocks: s.blocks + (it.blocks[0]?.t === "para" ? 0 : 1) };
+/** A list item or quote is a block and so is everything in it, except a paragraph that is all it holds. */
+function containerSize(blocks: Block[], chars: number): Size {
+  const s = sizeOfAll(blocks);
+  return { chars: s.chars + chars, blocks: blocks.length === 1 && blocks[0].t === "para" ? 1 : s.blocks + 1 };
 }
+const itemSize = (it: ListItem) => containerSize(it.blocks, 12); // room for its label
 const fits = (s: Size, max: Size) => s.chars <= max.chars && s.blocks <= max.blocks;
 
 /** Cuts text into pieces of at most `max` code points, at a newline or space where there is one. */

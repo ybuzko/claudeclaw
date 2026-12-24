@@ -120,6 +120,11 @@ describe("splitting", () => {
     const items = (n: number) => Array.from({ length: n }, (_, i) => `- i${i}`).join("\n");
     expect(toRichChunks(items(499)).length).toBe(1);
     expect(toRichChunks(items(500)).length).toBe(2);
+    // Accepted by the live API at the first count, refused at the second.
+    for (const [unit, sep, most] of [["- a\n  - b", "\n", 124], ["- a\n\n  b", "\n", 166], ["- # x", "\n", 249], ["> a\n>\n> b", "\n\n", 166], ["p", "\n\n", 500]] as const) {
+      expect(toRichChunks(Array(most).fill(unit).join(sep)).length).toBe(1);
+      expect(toRichChunks(Array(most + 1).fill(unit).join(sep)).length).toBe(2);
+    }
     const rows = (n: number) => "| a |\n|---|\n" + Array.from({ length: n }, () => "| r |").join("\n");
     expect(toRichChunks(rows(498)).length).toBe(1);
     expect(toRichChunks(rows(499)).length).toBe(2);
