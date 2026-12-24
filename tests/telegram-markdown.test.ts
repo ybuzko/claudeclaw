@@ -113,10 +113,8 @@ describe("splitting", () => {
   const words = (t: string) => t.match(/[a-z0-9]+/gi) ?? [];
 
   test("exactly at Telegram's limits it stays one message", () => {
-    expect(toRichChunks("a".repeat(RICH_LIMITS.chars - 1)).length).toBe(1);
-    expect(toRichChunks("a".repeat(RICH_LIMITS.chars + 1)).length).toBe(2);
-    // Characters are code points: these are 40,000 UTF-16 units.
-    expect(toRichChunks("😀".repeat(20_000)).length).toBe(1);
+    expect(toRichChunks("a".repeat(RICH_LIMITS.size - 4)).length).toBe(1);
+    expect(toRichChunks("a".repeat(RICH_LIMITS.size + 1)).length).toBe(2);
     const items = (n: number) => Array.from({ length: n }, (_, i) => `- i${i}`).join("\n");
     expect(toRichChunks(items(499)).length).toBe(1);
     expect(toRichChunks(items(500)).length).toBe(2);
@@ -130,10 +128,20 @@ describe("splitting", () => {
     expect(toRichChunks(rows(499)).length).toBe(2);
   });
 
+  test("leaves room for what formatting, bytes, cells and labels cost, or Telegram drops the end", () => {
+    // Sent whole, Telegram accepted each of these and returned it without its end.
+    const table = "| a | b |\n|---|---|\n" + Array(450).fill(`| ${"a".repeat(36)} | ${"b".repeat(36)} |`).join("\n");
+    const list = Array.from({ length: 450 }, (_, i) => `${100_000_000 + i}. [x] ${"a".repeat(72)}`).join("\n");
+    const formatted = "**ab** ".repeat(4000);
+    const cyrillic = "ж".repeat(20_000);
+    for (const text of [table, list, formatted, cyrillic]) expect(toRichChunks(text).length).toBe(2);
+    expect(md("999999999. a\n999999999. b")).toBe("999999999. a\n\n999999999. b");
+  });
+
   test("breaks between blocks, keeping tables and code whole where they fit", () => {
     const code = "```\n" + "c".repeat(50) + "\n```";
     const table = "| a | b |\n| --- | --- |\n| 1 | 2 |";
-    const chunks = split(["p".repeat(60), code, table, "end"].join("\n\n"), { chars: 100 });
+    const chunks = split(["p".repeat(60), code, table, "end"].join("\n\n"), { size: 100 });
     expect(chunks.map((c) => c.markdown)).toEqual(["p".repeat(60), code + "\n\n" + table + "\n\nend"]);
   });
 
@@ -148,24 +156,24 @@ describe("splitting", () => {
 
   test("code over the limit is closed and reopened, with its language", () => {
     const lines = Array.from({ length: 30 }, (_, i) => (i % 7 ? `  line ${i}` : ""));
-    const chunks = split("```py\n" + lines.join("\n") + "\n```", { chars: 100 });
+    const chunks = split("```py\n" + lines.join("\n") + "\n```", { size: 100 });
     expect(chunks.length).toBeGreaterThan(2);
     const bodies = chunks.map((c) => /^```py\n([\s\S]*)\n```$/.exec(c.markdown)![1]);
     expect(bodies.join("\n")).toBe(lines.join("\n"));
-    const long = split("```\n" + "x".repeat(250) + "\n```", { chars: 100 });
+    const long = split("```\n" + "x".repeat(250) + "\n```", { size: 100 });
     expect(long.map((c) => c.markdown.replace(/```|\n/g, "")).join("")).toBe("x".repeat(250));
   });
 
   test("lists go on counting, and one huge item goes on without a new marker", () => {
     const list = split(Array.from({ length: 9 }, (_, i) => `${i + 3}. n${i}`).join("\n"), { blocks: 5 });
     expect(list.map((c) => c.markdown.split("\n")[0])).toEqual(["3. n0", "7. n4", "11. n8"]);
-    const item = split("- one\n\n  " + "two ".repeat(60).trim() + "\n- three", { chars: 150 });
+    const item = split("- one\n\n  " + "two ".repeat(60).trim() + "\n- three", { size: 150 });
     expect(words(item.map((c) => c.markdown).join(" "))).toEqual(["one", ...Array(60).fill("two"), "three"]);
     expect(item.map((c) => c.markdown).join("\n").match(/^- /gm)?.length).toBe(2);
   });
 
   test("formatting continues on both sides of a cut", () => {
-    const chunks = split("**" + "word ".repeat(40).trim() + "**", { chars: 60 });
+    const chunks = split("**" + "word ".repeat(40).trim() + "**", { size: 60 });
     expect(chunks.length).toBeGreaterThan(3);
     for (const c of chunks) expect(c.markdown).toMatch(/^<b>[^<]+<\/b>$/);
     expect(words(chunks.map((c) => htmlToPlain(c.markdown)).join(" ")).length).toBe(40);
@@ -181,9 +189,9 @@ describe("splitting", () => {
       `| ${w()} | ${w()} |\n|---|---|\n` + Array.from({ length: 20 }, () => `| ${w()} | ${para(3)} |`).join("\n"),
       "```js\n" + Array.from({ length: 30 }, () => para(4)).join("\n") + "\n```", para(10),
     ].join("\n\n");
-    for (const [chars, blocks] of [[200, 500], [300, 6], [1000, 12], [5000, 20], [32768, 500]]) {
+    for (const [size, blocks] of [[200, 500], [300, 6], [1000, 12], [5000, 20], [32768, 500]]) {
       for (const key of ["markdown", "source"] as const) {
-        const seen = words(split(text, { chars, blocks }).map((c) => c[key]).join("\n")).filter((x) => /^w\d+$/.test(x));
+        const seen = words(split(text, { size, blocks }).map((c) => c[key]).join("\n")).filter((x) => /^w\d+$/.test(x));
         const once = seen.filter((x, i) => seen.indexOf(x) === i); // a repeated table header is the only repetition
         expect(once).toEqual(Array.from({ length: n }, (_, i) => `w${i}`));
         expect(seen.length - once.length).toBeLessThanOrEqual(2 * 20);

@@ -11,8 +11,15 @@
  * No runtime dependencies and no network; telegram.ts does the sending.
  */
 
-/** Telegram's rich-message limits. Characters are code points of the text after parsing. */
-export const RICH_LIMITS = { chars: 32_768, blocks: 500, columns: 20 };
+/**
+ * Telegram's rich-message limits. It documents 32,768 characters, and refuses more; but it also
+ * accepts a message and drops the end of it once text and formatting come to about 35,000 bytes.
+ * So `size` is measured in bytes, the way COST describes, and covers both.
+ */
+export const RICH_LIMITS = { size: 32_768, blocks: 500, columns: 20 };
+
+/** Bytes things take besides their text: measured with the live API, rounded up. */
+const COST = { block: 4, format: 8, link: 16, label: 16, row: 4, cell: 4 };
 export type RichLimits = typeof RICH_LIMITS;
 
 /** Containers nested deeper than this are shown as text: Telegram allows 16 levels, formatting included. */
@@ -493,6 +500,8 @@ function parseBlocks(lines: string[], refs: Refs, depth = 0): Block[] {
         const l = detab(lines[i]);
         const m = HR_RE.test(l) ? null : ITEM_RE.exec(l);
         if (!m || m[2].slice(-1) !== kind || /\d/.test(m[2]) !== ordered) break;
+        // Markdown numbers have at most nine digits; count on in a new list.
+        if (ordered && parseInt(first[2], 10) + items.length > 999_999_999) break;
         // One to four spaces after the marker set the content's column; more are indented code.
         const gap = m[4] === undefined ? 1 : detab(m[3]).length <= 4 ? detab(m[3]).length : 1;
         const width = m[1].length + m[2].length + gap;
@@ -706,52 +715,68 @@ function renderBlocks(blocks: Block[], mode: Mode): string {
 
 // --- Measuring and splitting ---
 
-interface Size { chars: number; blocks: number }
-const codePoints = (s: string) => { let n = 0; for (const _ of s) n++; return n; };
+interface Size { size: number; blocks: number }
 
-function inlineChars(nodes: Inline[]): number {
-  return nodes.reduce((n, x) => n + (x.t === "br" ? 1 : "v" in x ? codePoints(x.v) : inlineChars(x.c) + (x.t === "link" ? x.url.length : 0)), 0);
+function charSize(ch: string): number {
+  const code = ch.codePointAt(0)!;
+  if (ch === "\n") return 2;
+  return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+}
+const textSize = (s: string) => { let n = 0; for (const ch of s) n += charSize(ch); return n; };
+
+/** What a node takes besides its content. */
+const ownSize = (n: Inline) => (n.t === "link" ? COST.link + textSize(n.url) : n.t === "text" || n.t === "br" ? 0 : COST.format);
+
+function inlineSize(nodes: Inline[]): number {
+  return nodes.reduce((n, x) => n + ownSize(x) + (x.t === "br" ? 2 : "v" in x ? textSize(x.v) : inlineSize(x.c)), 0);
 }
 
-/** At least what Telegram counts: link targets and a separator per block and cell are included. */
 function sizeOf(b: Block): Size {
   switch (b.t) {
-    case "hr": return { chars: 1, blocks: 1 };
-    case "code": return { chars: codePoints(b.text) + 1, blocks: 1 };
-    case "table": return { chars: [b.header, ...b.rows].reduce((n, r) => n + rowChars(r), 0), blocks: 2 + b.rows.length };
-    case "quote": return containerSize(b.blocks, 1);
-    case "list": return b.items.reduce((s, it) => add(s, itemSize(it)), { chars: 0, blocks: 1 });
-    default: return { chars: inlineChars(b.c) + 1, blocks: 1 };
+    case "hr": return { size: COST.block, blocks: 1 };
+    case "code": return { size: COST.block + textSize(b.text), blocks: 1 };
+    case "table": return { size: [b.header, ...b.rows].reduce((n, r) => n + rowSize(r), COST.block), blocks: 2 + b.rows.length };
+    case "quote": return containerSize(b.blocks, COST.block);
+    case "list": return b.items.reduce((s, it) => add(s, itemSize(it)), { size: COST.block, blocks: 1 });
+    default: return { size: COST.block + inlineSize(b.c), blocks: 1 };
   }
 }
-const add = (a: Size, b: Size): Size => ({ chars: a.chars + b.chars, blocks: a.blocks + b.blocks });
-const sizeOfAll = (blocks: Block[]) => blocks.reduce((s, b) => add(s, sizeOf(b)), { chars: 0, blocks: 0 });
-const rowChars = (row: Inline[][]) => row.reduce((n, c) => n + inlineChars(c) + 1, 0);
+const add = (a: Size, b: Size): Size => ({ size: a.size + b.size, blocks: a.blocks + b.blocks });
+const sizeOfAll = (blocks: Block[]) => blocks.reduce((s, b) => add(s, sizeOf(b)), { size: 0, blocks: 0 });
+const rowSize = (row: Inline[][]) => row.reduce((n, c) => n + inlineSize(c) + COST.cell, COST.row);
 /** A list item or quote is a block and so is everything in it, except a paragraph that is all it holds. */
-function containerSize(blocks: Block[], chars: number): Size {
+function containerSize(blocks: Block[], own: number): Size {
   const s = sizeOfAll(blocks);
-  return { chars: s.chars + chars, blocks: blocks.length === 1 && blocks[0].t === "para" ? 1 : s.blocks + 1 };
+  return { size: s.size + own, blocks: blocks.length === 1 && blocks[0].t === "para" ? 1 : s.blocks + 1 };
 }
-const itemSize = (it: ListItem) => containerSize(it.blocks, 12); // room for its label
-const fits = (s: Size, max: Size) => s.chars <= max.chars && s.blocks <= max.blocks;
+const itemSize = (it: ListItem) => containerSize(it.blocks, COST.label);
+const fits = (s: Size, max: Size) => s.size <= max.size && s.blocks <= max.blocks;
 
-/** Cuts text into pieces of at most `max` code points, at a newline or space where there is one. */
-export function cutText(text: string, max: number, first = max): string[] {
+/** Cuts text into pieces of at most `max` code points (or `weigh` units), at a newline or space where there is one. */
+export function cutText(text: string, max: number, first = max, weigh: (ch: string) => number = () => 1): string[] {
   const pieces: string[] = [];
-  let rest = [...text];
+  const chars = [...text];
+  let start = 0;
   let room = first;
-  while (rest.length > room) {
-    let cut = room;
-    for (const sep of ["\n", " "]) {
-      const at = rest.lastIndexOf(sep, room - 1);
-      if (at >= room / 2) { cut = at + 1; break; }
+  while (start < chars.length) {
+    let end = start;
+    let used = 0;
+    let newline = 0;
+    let space = 0;
+    for (; end < chars.length; end++) {
+      const w = weigh(chars[end]);
+      if (used + w > room && end > start) break;
+      used += w;
+      if (used < room / 2) continue;
+      if (chars[end] === "\n") newline = end + 1;
+      else if (chars[end] === " ") space = end + 1;
     }
-    pieces.push(rest.slice(0, cut).join(""));
-    rest = rest.slice(cut);
+    if (end < chars.length) end = newline || space || end;
+    pieces.push(chars.slice(start, end).join(""));
+    start = end;
     room = max;
   }
-  if (rest.length > 0 || pieces.length === 0) pieces.push(rest.join(""));
-  return pieces;
+  return pieces.length > 0 ? pieces : [""];
 }
 
 /** Cuts formatted text; formatting that spans a cut continues on both sides. */
@@ -759,45 +784,39 @@ function cutInline(nodes: Inline[], max: number): Inline[][] {
   const pieces: Inline[][] = [[]];
   let used = 0;
   const next = () => { pieces.push([]); used = 0; };
+  const put = (n: Inline) => { pieces[pieces.length - 1].push(n); used += inlineSize([n]); };
   for (const n of nodes) {
-    const size = inlineChars([n]);
-    if (used + size <= max) { pieces[pieces.length - 1].push(n); used += size; continue; }
+    const size = inlineSize([n]);
+    if (used + size <= max) { put(n); continue; }
     if (n.t === "br") { next(); continue; }
+    const own = ownSize(n);
     if ("v" in n) {
-      if (n.t === "code" && size <= max) next();
-      cutText(n.v, max, Math.max(1, max - used)).forEach((v, k) => {
+      if (n.t === "code" && used > 0) next();
+      cutText(n.v, max - own, Math.max(1, max - own - used), charSize).forEach((v, k) => {
         if (k > 0) next();
-        pieces[pieces.length - 1].push({ t: n.t, v });
-        used += codePoints(v);
+        put({ t: n.t, v });
       });
       continue;
     }
     if (used > 0) next();
-    const overhead = n.t === "link" ? n.url.length : 0;
-    if (overhead >= max / 2) {
-      // The target alone fills a message: write it out as text.
-      for (const p of cutInline([...n.c, { t: "text", v: ` (${(n as { url: string }).url})` }], max)) {
-        if (pieces[pieces.length - 1].length > 0) next();
-        pieces[pieces.length - 1].push(...p);
-        used = inlineChars(p);
-      }
-      continue;
-    }
-    cutInline(n.c, max - overhead).forEach((c, k) => {
+    // A target that alone fills most of a message is written out as text.
+    const parts = n.t === "link" && own >= max / 2
+      ? cutInline([...n.c, { t: "text", v: ` (${n.url})` }], max)
+      : cutInline(n.c, max - own).map((c): Inline[] => [{ ...n, c }]);
+    parts.forEach((p, k) => {
       if (k > 0) next();
-      pieces[pieces.length - 1].push({ ...n, c });
-      used = inlineChars(c) + overhead;
+      p.forEach(put);
     });
   }
   return pieces.filter((p) => p.length > 0);
 }
 
 /** Groups consecutive things so that each group fits; one that never fits is a group of its own. */
-function group<T>(items: T[], size: (x: T) => Size, max: Size): T[][] {
+function group<T>(items: T[], measure: (x: T) => Size, max: Size): T[][] {
   const groups: T[][] = [];
-  let total: Size = { chars: 0, blocks: 0 };
+  let total: Size = { size: 0, blocks: 0 };
   for (const x of items) {
-    const s = size(x);
+    const s = measure(x);
     if (groups.length > 0 && fits(add(total, s), max)) { groups[groups.length - 1].push(x); total = add(total, s); }
     else { groups.push([x]); total = s; }
   }
@@ -811,38 +830,37 @@ function breakBlock(b: Block, max: Size): Block[] {
     case "para":
     case "def":
     case "heading":
-      return cutInline(b.c, max.chars - 1).map((c) => ({ ...b, c }));
+      return cutInline(b.c, max.size - COST.block).map((c) => ({ ...b, c }));
     case "code": {
-      const line = (l: string) => ({ chars: codePoints(l) + 1, blocks: 0 });
-      const room = { chars: max.chars - 1, blocks: max.blocks };
+      const line = (l: string) => ({ size: textSize(l) + 2, blocks: 0 });
+      const room = { size: max.size - COST.block, blocks: max.blocks };
       const whole: string[] = [];
       const texts: string[] = [];
       const flush = () => { for (const g of group(whole.splice(0), line, room)) texts.push(g.join("\n")); };
       for (const l of b.text.split("\n")) {
-        if (line(l).chars <= room.chars) { whole.push(l); continue; }
+        if (line(l).size <= room.size) { whole.push(l); continue; }
         flush();
-        const chars = [...l];
-        for (let k = 0; k < chars.length; k += room.chars) texts.push(chars.slice(k, k + room.chars).join(""));
+        texts.push(...cutText(l, room.size, room.size, charSize));
       }
       flush();
       return texts.map((text) => ({ ...b, text }));
     }
     case "table": {
-      const room: Size = { chars: max.chars - rowChars(b.header), blocks: max.blocks - 2 };
+      const room: Size = { size: max.size - COST.block - rowSize(b.header), blocks: max.blocks - 2 };
       // A header that leaves little room for rows cannot be repeated.
-      if (room.chars < max.chars / 2 || room.blocks < 1) return breakBlock({ t: "code", lang: "", text: b.source }, max);
-      const perCell = Math.floor(room.chars / b.align.length) - 1;
+      if (room.size < max.size / 2 || room.blocks < 1) return breakBlock({ t: "code", lang: "", text: b.source }, max);
+      const perCell = Math.floor((room.size - COST.row) / b.align.length) - COST.cell;
       const rows = b.rows.flatMap((r) => {
-        if (rowChars(r) <= room.chars) return [r];
+        if (rowSize(r) <= room.size) return [r];
         const cut = r.map((c) => cutInline(c, perCell));
         return Array.from({ length: Math.max(...cut.map((c) => c.length)) }, (_, k) => cut.map((c) => c[k] ?? []));
       });
-      return group(rows, (r) => ({ chars: rowChars(r), blocks: 1 }), room).map((g) => ({ ...b, rows: g }));
+      return group(rows, (r) => ({ size: rowSize(r), blocks: 1 }), room).map((g) => ({ ...b, rows: g }));
     }
     case "quote":
-      return splitBlocks(b.blocks, { chars: max.chars - 1, blocks: max.blocks - 1 }).map((blocks) => ({ ...b, blocks }));
+      return splitBlocks(b.blocks, { size: max.size - COST.block, blocks: max.blocks - 1 }).map((blocks) => ({ ...b, blocks }));
     case "list": {
-      const room: Size = { chars: max.chars, blocks: max.blocks - 1 };
+      const room: Size = { size: max.size - COST.block, blocks: max.blocks - 1 };
       const out: Block[] = [];
       let at = b.start;
       for (const g of group(b.items, itemSize, room)) {
@@ -850,7 +868,7 @@ function breakBlock(b: Block, max: Size): Block[] {
         at += g.length;
         if (fits(itemSize(g[0]), room)) { out.push({ ...b, start, items: g }); continue; }
         // One item over the limit: the rest of its content follows without a marker of its own.
-        const parts = splitBlocks(g[0].blocks, { chars: room.chars - 12, blocks: room.blocks - 1 });
+        const parts = splitBlocks(g[0].blocks, { size: room.size - COST.label, blocks: room.blocks - 1 });
         out.push({ ...b, start, items: [{ ...g[0], blocks: parts[0] }] });
         for (const p of parts.slice(1)) out.push(...p);
       }
