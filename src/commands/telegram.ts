@@ -19,7 +19,7 @@ import { extname, join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wizard";
 import { extractTopicNameEvents, isForumServiceMessage, learnTopicNameEvents } from "../topicNames";
-import { cutText, escapeRichText, htmlToPlain, richMessageText, splitTelegramHtml, tidyAroundDirectives, toRichChunks, type RichChunk } from "../telegramMarkdown";
+import { cutText, escapeRichText, htmlToPlain, quoteText, richMessageText, splitTelegramHtml, tidyAroundDirectives, toRichChunks, type RichChunk } from "../telegramMarkdown";
 import type { SendHooks, SendTarget } from "../ui/services/topicSend";
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
@@ -113,7 +113,8 @@ interface TelegramMessage {
      *  topic's creation service message; this carries the topic's ORIGINAL name. */
     forum_topic_created?: { name?: string; icon_color?: number; icon_custom_emoji_id?: string };
   };
-  quote?: { text?: string };
+  /** Quoting part of a rich message leaves `text` empty and fills `rich_texts` (Array of RichText). */
+  quote?: { text?: string; rich_texts?: unknown[] };
   chat: { id: number; type: string; title?: string; is_forum?: boolean };
   message_thread_id?: number;
   /** True when the message was sent inside a forum topic. */
@@ -2168,11 +2169,11 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     // Lets the page recognise its own message in the transcript; src/ui/services/chatClean.ts removes it.
     if (web) promptParts.push(`[web:${web.id}]`);
     // Include the message being replied to / quoted so Claude has the context.
-    // Telegram puts the full original in reply_to_message; quote.text holds the
+    // Telegram puts the full original in reply_to_message; quote holds the
     // specific highlighted excerpt when the user quotes only part of a message.
     const repliedText = message.reply_to_message?.text ?? message.reply_to_message?.caption
       ?? richMessageText(message.reply_to_message?.rich_message);
-    const quotedExcerpt = message.quote?.text;
+    const quotedExcerpt = quoteText(message.quote);
     if (quotedExcerpt || repliedText) {
       const fromBot = botId != null && message.reply_to_message?.from?.id === botId;
       // The bot's copy of a web message is the owner's words, not the agent's.

@@ -1026,3 +1026,10 @@ export function richMessageText(rich: unknown): string | undefined {
   if (!isObject(rich) || !Array.isArray(rich.blocks)) return undefined;
   return blocksText(rich.blocks) || undefined;
 }
+
+/** The words picked out by a received `quote`, or undefined when it holds none. A quote from a rich
+ *  message has them in `rich_texts`: one element per quotable text of the original, some empty. */
+export function quoteText(quote: { text?: string; rich_texts?: unknown[] } | undefined): string | undefined {
+  if (quote?.text?.trim()) return quote.text;
+  return quote?.rich_texts?.map(richText).filter((t) => t.trim()).join("\n") || undefined;
+}

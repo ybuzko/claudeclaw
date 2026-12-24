@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  htmlToPlain, RICH_LIMITS, richMessageText, splitTelegramHtml, tidyAroundDirectives, toRichChunks,
+  htmlToPlain, quoteText, RICH_LIMITS, richMessageText, splitTelegramHtml, tidyAroundDirectives, toRichChunks,
 } from "../src/telegramMarkdown";
 
 const md = (text: string) => {
@@ -258,4 +258,26 @@ test("reading a received rich message", () => {
   expect(richMessageText({ blocks })).toBe(
     "T\n\nhello b c l\n\na | b\n1 | \n\n• x\n  1. y\n• [x] z\n\n> q1\n> q2\n\nls\n  x\n\n---\n\n[photo] cap");
   for (const junk of [undefined, null, "x", {}, { blocks: [] }, { blocks: [null, 3, { type: "new" }] }]) expect(richMessageText(junk)).toBeUndefined();
+});
+
+describe("the excerpt of a replied-to message", () => {
+  // As in handleMessage: the quote's words, else the whole message.
+  const full = "the whole message";
+  const excerpt = (quote?: Parameters<typeof quoteText>[0]) => quoteText(quote) ?? full;
+
+  test("a plain quote is used as it is", () => {
+    expect(excerpt({ text: " some words" })).toBe(" some words");
+  });
+  test("a rich quote joins its non-empty parts", () => {
+    const rich_texts = ["", ["some ", { type: "bold", text: ["bold ", { type: "italic", text: "words" }] }, " here"], "", { type: "bold", text: "item" }, " ", "last"];
+    expect(excerpt({ text: "", rich_texts })).toBe("some bold words here\nitem\nlast");
+  });
+  test("a quote without words falls back to the full message", () => {
+    for (const quote of [{}, { text: "" }, { text: " \n" }, { text: "", rich_texts: [] }, { text: "", rich_texts: ["", [], { type: "bold", text: "" }] }]) {
+      expect(excerpt(quote)).toBe(full);
+    }
+  });
+  test("a reply without a quote gives the full message", () => {
+    expect(excerpt()).toBe(full);
+  });
 });
