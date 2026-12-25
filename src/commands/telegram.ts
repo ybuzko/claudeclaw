@@ -1,7 +1,7 @@
 import { ensureProjectClaudeMd, run, runUserMessage, runFork, killActive, isThreadBusy, compactCurrentSession, compactCurrentThreadSession, isRateLimited, getRateLimitResetAt, getPermissionMode, setPermissionMode, type PermissionMode } from "../runner";
 import { formatContextReport } from "../contextWindow";
 import { MAX_USER_TEXT_CHARS, tooLongNotice, wrapUntrusted } from "../prompt-safety";
-import { isAllowed } from "../allowlist";
+import { telegramRole } from "../allowlist";
 import { extractErrorDetail } from "../messaging";
 import { loadPendingResume } from "../pending-resume";
 import { getSettings, loadSettings } from "../config";
@@ -1329,7 +1329,7 @@ async function handleMyChatMember(update: TelegramMyChatMemberUpdate): Promise<v
   if (!isGroup || !wasOut || !isIn) return;
 
   const adderId = update.from.id;
-  if (!isAllowed(adderId, config.allowedUserIds)) {
+  if (telegramRole(adderId, chat, config) !== "owner") {
     console.log(`[Telegram] Unauthorized add to ${chat.id} by ${adderId}; leaving.`);
     await callApi(config.token, "leaveChat", { chat_id: chat.id }).catch(() => {});
     return;
@@ -1387,6 +1387,27 @@ const CONTROL_COMMANDS = new Set([
   "/modelhaiku", "/modelsonnet", "/modelopus", "/modelfable", "/modelid", "/modeldefault",
   "/queue", "/queueon", "/queueoff", "/fork", "/mode",
 ]);
+
+/** A control command, a wizard trigger or a skill, by its own name or by its name in the bot's menu. */
+async function isKnownCommand(command: string): Promise<boolean> {
+  if (CONTROL_COMMANDS.has(command) || isWizardTrigger(command)) return true;
+  if (await resolveSkillPrompt(command)) return true;
+  return (await listSkills()).some((s) => `/${skillMenuName(s.name)}` === command);
+}
+
+/**
+ * A name as it may appear in a prompt line. Control characters, line separators, brackets and
+ * colons go, so that no name can start a new line or look like the `(id:N)` of `senderLine`.
+ */
+function promptName(name: string): string {
+  return name.replace(/(?!\u200d)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Ps}\p{Pe}<>:：﹕︰∶ː]/gu, " ").replace(/\s+/g, " ").trim();
+}
+
+/** First line of a prompt. The id is Telegram's `from.id`; src/ui/services/chatClean.ts parses the line. */
+function senderLine(from: TelegramUser | undefined): string {
+  const id = from?.id ?? "unknown";
+  return `[Telegram from ${promptName(from?.username ?? "") || id} (id:${id})]`;
+}
 
 // userId -> profile, for the name in prompts and in the marker. Learned from incoming messages, else asked once.
 const knownUsers = new Map<number, TelegramUser>();
@@ -1450,7 +1471,7 @@ export async function deliverWebMessage(target: SendTarget, text: string, id: st
   const isPrivate = target.key.startsWith("tg:dm:");
   // A private chat's id is the user's id.
   const userId = isPrivate ? chatId : ownerId;
-  if (!isAllowed(userId, config.allowedUserIds)) return hooks.onState("failed", "This person may not talk to the bot.");
+  if (telegramRole(userId, { id: chatId, type: isPrivate ? "private" : "supergroup" }, config) !== "owner") return hooks.onState("failed", "This person may not talk to the bot.");
   if (getTelegramSessionKey(chatId, threadId, userId, isPrivate, config.dmIsolation) !== target.key) {
     return hooks.onState("failed", "This chat no longer uses this session.");
   }
@@ -1593,7 +1614,7 @@ function dispatchIncoming(m: TelegramMessage): void {
     return;
   }
   if (m.media_group_id) {
-    const akey = `${m.chat.id}:${m.message_thread_id ?? 0}:${m.media_group_id}`;
+    const akey = `${splitKey(m)}:${m.media_group_id}`;
     const album = pendingAlbums.get(akey);
     if (album) {
       album.items.push(m);
@@ -1665,7 +1686,9 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     `Handle message chat=${chatId} type=${chatType} from=${userId ?? "unknown"} reason=${triggerReason} text="${(text ?? "").slice(0, 80)}"`
   );
 
-  if (!isAllowed(userId, config.allowedUserIds)) {
+  const role = telegramRole(userId, message.chat, config);
+  const isOwner = role === "owner";
+  if (!role) {
     if (isPrivate) {
       await sendMessage(config.token, chatId, "Unauthorized.");
     } else {
@@ -1683,6 +1706,10 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   if (message.from && !web) knownUsers.set(message.from.id, message.from);
 
   const command = text ? extractTelegramCommand(text) : null;
+  if (command && !isOwner && (await isKnownCommand(command))) {
+    await sendMessage(config.token, chatId, "Commands are limited to the bot's owner.", threadId);
+    return;
+  }
   if (command === "/start") {
     await sendMessage(
       config.token,
@@ -1941,8 +1968,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     const typingInterval = setInterval(() => sendTyping(config.token, chatId, threadId), 4000);
     try {
       await sendTyping(config.token, chatId, threadId);
-      const senderLabel = message.from?.username ?? String(userId ?? "unknown");
-      const result = await runFork(`[Telegram from ${senderLabel}]\nMessage: ${forkPrompt}`);
+      const result = await runFork(`${senderLine(message.from)}\nMessage: ${forkPrompt}`);
       if (result.exitCode !== 0) {
         await sendMessage(config.token, chatId, `Fork error (exit ${result.exitCode}): ${result.stderr || "Unknown error"}`, threadId);
       } else {
@@ -2000,9 +2026,9 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     return;
   }
 
-  // Secretary: detect reply to a bot alert message → treat as custom reply
+  // Secretary: detect reply to a bot alert message → treat as custom reply (owner only, like its buttons)
   const replyToMsgId = message.reply_to_message?.message_id;
-  if (replyToMsgId && text && botId && message.reply_to_message?.from?.id === botId) {
+  if (isOwner && replyToMsgId && text && botId && message.reply_to_message?.from?.id === botId) {
     try {
       const lookupResp = await fetch(`http://127.0.0.1:9999/pending/by-bot-msg/${replyToMsgId}`);
       if (lookupResp.ok) {
@@ -2029,9 +2055,10 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     `[${new Date().toLocaleTimeString()}] Telegram ${label}${mediaSuffix}: "${text.slice(0, 60)}${text.length > 60 ? "..." : ""}"`
   );
 
-  // Plugin wizard: local control-plane logic — not subject to rate limiting
+  // Plugin wizard: local control-plane logic — not subject to rate limiting. Owner only: what a
+  // chat member writes while the owner has a wizard open here is an ordinary message.
   const wizardCtx = { iface: "telegram" as const, scopeId: String(chatId) };
-  if ((command && isWizardTrigger(command)) || hasActiveWizard(wizardCtx)) {
+  if (isOwner && ((command && isWizardTrigger(command)) || hasActiveWizard(wizardCtx))) {
     const reply = await handleWizardInput(wizardCtx, text.trim());
     await sendMessage(config.token, chatId, reply, threadId);
     return;
@@ -2131,7 +2158,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
 
     // Skill routing: resolve slash commands to SKILL.md prompts
     let skillContext: string | null = null;
-    if (command && command !== "/start" && command !== "/reset" && command !== "/compact" && command !== "/status" && command !== "/context" && command !== "/kill" && command !== "/verbose" && command !== "/fork" && command !== "/mode") {
+    if (isOwner && command && command !== "/start" && command !== "/reset" && command !== "/compact" && command !== "/status" && command !== "/context" && command !== "/kill" && command !== "/verbose" && command !== "/fork" && command !== "/mode") {
       try {
         skillContext = await resolveSkillPrompt(command);
         if (skillContext) {
@@ -2164,7 +2191,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       }
     }
 
-    const promptParts = [`[Telegram from ${label}]`];
+    const promptParts = [senderLine(message.from)];
     if (threadId) promptParts.push(`[thread:${threadId}]`);
     // Lets the page recognise its own message in the transcript; src/ui/services/chatClean.ts removes it.
     if (web) promptParts.push(`[web:${web.id}]`);
@@ -2179,10 +2206,10 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       // The bot's copy of a web message is the owner's words, not the agent's.
       const mirrored = fromBot ? WEB_MARKER_RE.exec(repliedText ?? "") : null;
       const who = mirrored
-        ? `a message from ${mirrored[1]}`
+        ? `a message from ${promptName(mirrored[1])}`
         : fromBot
           ? "your own earlier message"
-          : `a message from ${message.reply_to_message?.from?.first_name ?? "someone"}`;
+          : `a message from ${promptName(message.reply_to_message?.from?.first_name ?? "") || "someone"}`;
       const quoted = (quotedExcerpt ?? repliedText!).replace(WEB_MARKER_RE, "");
       promptParts.push(`In reply to ${who}: ${wrapUntrusted("replied-message", quoted, 2000)}`);
     }
@@ -2368,7 +2395,9 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
 
   // Enforce allowlist on callback queries (same policy as regular messages)
   const callbackUserId = query.from.id;
-  if (!isAllowed(callbackUserId, config.allowedUserIds)) {
+  const role = telegramRole(callbackUserId, query.message?.chat, config);
+  const secMatch = data.match(/^sec_(yes|no)_([0-9a-f]{8})$/);
+  if (!role || (secMatch && role !== "owner")) {
     await callApi(config.token, "answerCallbackQuery", {
       callback_query_id: query.id,
       text: "Unauthorized.",
@@ -2376,8 +2405,7 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
     return;
   }
 
-  // Secretary pattern: "sec_yes_<8hex>" or "sec_no_<8hex>"
-  const secMatch = data.match(/^sec_(yes|no)_([0-9a-f]{8})$/);
+  // Secretary pattern: "sec_yes_<8hex>" or "sec_no_<8hex>" (owner only, checked above)
   if (secMatch) {
     const action = secMatch[1];
     const pendingId = secMatch[2];
@@ -2452,7 +2480,15 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
     const chatId = query.message?.chat.id ?? query.from.id;
     const threadId = query.message?.message_thread_id;
     try {
-      const result = await runUserMessage("telegram", `[Button pressed: ${label}]`);
+      const prompt = `${senderLine(query.from)}\n[Button pressed: ${label}]`;
+      // The owner's presses run in the global session, which is also their private chat. A chat
+      // member's must not: they run in the session of the chat the button is in.
+      const result = role === "owner"
+        ? await runUserMessage("telegram", prompt)
+        : await runUserMessage(
+            "telegram", prompt, getTelegramSessionKey(chatId, threadId, callbackUserId, false, config.dmIsolation),
+            undefined, undefined, undefined, chatModels.get(modelKey(chatId, threadId)),
+          );
       if (result.exitCode === 0 && result.stdout) {
         const { cleanedText: afterReact, reactionEmoji } = extractReactionDirective(result.stdout);
         const { cleanedText: afterVoice, voicePaths } = extractVoiceDirectives(afterReact);
@@ -2492,6 +2528,10 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
 
 // --- Bot command menu registration ---
 
+function skillMenuName(name: string): string {
+  return name.toLowerCase().replace(/[-.:]/g, "_").replace(/[^a-z0-9_]/g, "").slice(0, 32);
+}
+
 async function registerBotCommands(token: string): Promise<void> {
   try {
     const skills = await listSkills();
@@ -2524,11 +2564,7 @@ async function registerBotCommands(token: string): Promise<void> {
     ];
     for (const skill of skills) {
       // Telegram commands: 1-32 chars, lowercase a-z, 0-9, underscores only
-      const cmd = skill.name
-        .toLowerCase()
-        .replace(/[-.:]/g, "_")
-        .replace(/[^a-z0-9_]/g, "")
-        .slice(0, 32);
+      const cmd = skillMenuName(skill.name);
       if (!cmd || cmd === "start" || cmd === "reset") continue;
       if (cmd.length > 30) continue;
       const desc = skill.description.length >= 3

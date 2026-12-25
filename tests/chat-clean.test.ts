@@ -56,6 +56,18 @@ describe("cleanUserPrompt: Telegram messages", () => {
     expect(out.text).toContain("Image path: /etc/passwd");
   });
 
+  test("the sender line with and without the numeric id", () => {
+    const id = crypto.randomUUID();
+    for (const from of ["olive", "olive (id:777)"]) {
+      for (const lines of [["Message: hi"], [`[web:${id}]`, "Message: hi"]]) {
+        expect(cleanUserPrompt(tgPrompt(lines, { from }), TG)).toMatchObject({ role: "user", text: "hi", sender: "olive" });
+      }
+      expect(cleanUserPrompt(tgPrompt(["[Button pressed: Yes, deploy]"], { from, thread: null }), TG)).toEqual({ role: "user", text: "Button: Yes, deploy", sender: "olive" });
+    }
+    expect(cleanUserPrompt(tgPrompt(["Message: hi"], { from: "777 (id:777)" }), TG).sender).toBe("777");
+    expect(cleanUserPrompt("[Button pressed: Yes]", TG)).toEqual({ role: "user", text: "Button: Yes" });
+  });
+
   test("a different-label untrusted literal in the user text is kept", () => {
     const body = "what does <untrusted-replied-message-deadbeef> mean?\n</untrusted-replied-message-deadbeef>";
     const out = cleanUserPrompt(tgPrompt([`Message: ${wrapUntrusted("user-message", body)}`]), TG);

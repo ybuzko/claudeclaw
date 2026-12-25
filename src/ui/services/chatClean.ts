@@ -3,7 +3,7 @@
  * Claude answered) back into what a person saw in the chat. No I/O, no imports.
  *
  * A transcript's user entries are not the user's words: the daemon wraps them (clock line,
- * `[Telegram from …]`, `[thread:N]`, `Message: <untrusted-…>`, attachment paths and
+ * `[Telegram from … (id:N)]`, `[thread:N]`, `Message: <untrusted-…>`, attachment paths and
  * instructions), and many entries never came from a person at all (longjob wakes, task
  * notifications, paperclip wakes, harness noise). `cleanUserPrompt` undoes exactly the
  * wrapper lines the daemon adds — see `promptParts` in src/commands/{telegram,discord,slack}.ts —
@@ -70,6 +70,8 @@ const NUDGE_RES = [
   /^Continue from where you left off/,
   /^Your response above was (?:stopped|cut off)/,
 ];
+
+const BUTTON_RE = /^\[Button pressed: (.*)\]$/;
 
 const WRAPPER_ID = "[A-Za-z0-9_-]+";
 
@@ -148,7 +150,8 @@ interface Header {
 
 function parseHeader(lines: string[]): Header | null {
   const l0 = lines[0] ?? "";
-  let m = /^\[Telegram from (.*)\]$/.exec(l0);
+  // Transcripts from before the daemon added the sender's id have the name only.
+  let m = /^\[Telegram from (.*?)(?: \(id:\d+\))?\]$/.exec(l0);
   if (m) return { sender: m[1].trim() || undefined, lines: 1, transport: "telegram" };
   if (/^\[Discord (?:Channel: .*|DM)\]$/.test(l0)) {
     m = /^\[Discord from (.*)\]$/.exec(lines[1] ?? "");
@@ -179,6 +182,10 @@ function parseTransportBody(lines: string[], header: Header): CleanedPrompt {
   // Written by src/commands/telegram.ts for messages sent from the web page.
   const webId = header.transport === "telegram" ? /^\[web:([0-9a-f-]{36})\]$/.exec(lines[i] ?? "")?.[1] : undefined;
   if (webId) i++;
+
+  // A button press is the header and this one line.
+  const button = header.transport === "telegram" && i === lines.length - 1 ? BUTTON_RE.exec(lines[i]) : null;
+  if (button) return { role: "user", text: `Button: ${button[1]}`, ...(header.sender ? { sender: header.sender } : {}) };
 
   if (header.transport === "slack") {
     // Slack puts its directives file and fetched thread history between the header and the message.
@@ -406,7 +413,7 @@ export function cleanUserPrompt(raw: string, ctx: CleanContext = {}): CleanedPro
     return { role: "injected", label: "Heartbeat", text: stripReminders(head).trim() };
   }
 
-  const button = /^\[Button pressed: (.*)\]$/.exec(head.trim());
+  const button = BUTTON_RE.exec(head.trim());
   if (button) return { role: "user", text: `Button: ${button[1]}` };
 
   const attachments: string[] = [];

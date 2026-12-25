@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { isAllowed, isDiscordAuthorized } from "../src/allowlist";
+import { parseSettings } from "../src/config";
 
 test("empty allowlist denies everything", () => {
   expect(isAllowed(123, [])).toBe(false);
@@ -34,4 +35,14 @@ test("unlisted user is denied everywhere", () => {
 });
 test("missing channelAllowedUserIds config does not throw", () => {
   expect(isDiscordAuthorized("u1", true, "chan1", [], undefined)).toBe(false);
+});
+
+// --- telegram.chatAllowedUserIds ---
+
+test("chatAllowedUserIds: empty by default, malformed entries grant nothing", () => {
+  const parse = (chatAllowedUserIds?: unknown) => parseSettings({ telegram: { chatAllowedUserIds } }).telegram.chatAllowedUserIds;
+  expect(parse()).toEqual({});
+  for (const bad of [null, 5, "x", [[1]], true]) expect(parse(bad)).toEqual({});
+  expect(parse({ "-100": [5, 6], "-200": 5, "-300": "5", "-400": { 0: 5 }, "-500": null, group: [5], "": [5] })).toEqual({ "-100": [5, 6] });
+  expect(parse({ "-100": ["5", 5.5, -5, 0, null, [5], true, 2 ** 60, 7] })).toEqual({ "-100": [7] });
 });

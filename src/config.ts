@@ -78,7 +78,7 @@ const DEFAULT_SETTINGS: Settings = {
     excludeWindows: [],
     forwardToTelegram: true,
   },
-  telegram: { token: "", allowedUserIds: [], listenChats: [], receiveEnabled: true, dmIsolation: "shared" },
+  telegram: { token: "", allowedUserIds: [], chatAllowedUserIds: {}, listenChats: [], receiveEnabled: true, dmIsolation: "shared" },
   discord: { token: "", allowedUserIds: [], listenChannels: [], listenGuilds: [], allowedGuilds: [], imageOutputRoots: [], streaming: false },
   slack: { botToken: "", appToken: "", allowedUserIds: [], listenChannels: [], allowBots: [], allowBotIds: [] },
   security: { level: "moderate", allowedTools: [], disallowedTools: [] },
@@ -108,6 +108,8 @@ export interface HeartbeatConfig {
 export interface TelegramConfig {
   token: string;
   allowedUserIds: number[];
+  /** chatId -> extra user IDs allowed in that group only (never in private chats, no commands). */
+  chatAllowedUserIds: Record<string, number[]>;
   listenChats: number[];
   /** When false, skip Telegram polling (incoming messages). Useful for send-only instances. Default: true */
   receiveEnabled: boolean;
@@ -345,6 +347,7 @@ export function parseSettings(
     telegram: {
       token: process.env.TELEGRAM_TOKEN?.trim() || (typeof raw.telegram?.token === "string" ? raw.telegram.token.trim() : ""),
       allowedUserIds: raw.telegram?.allowedUserIds ?? [],
+      chatAllowedUserIds: parseChatAllowedUserIds(raw.telegram?.chatAllowedUserIds),
       listenChats: Array.isArray(raw.telegram?.listenChats) ? raw.telegram.listenChats.map(Number) : [],
       receiveEnabled: raw.telegram?.receiveEnabled !== false,
       dmIsolation: raw.telegram?.dmIsolation === "perUser" ? "perUser" : "shared",
@@ -444,6 +447,16 @@ const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
 
 function parseTimezone(value: unknown): string {
   return normalizeTimezoneName(value);
+}
+
+/** Anything that is not a list of positive whole numbers under a numeric chat id grants nothing. */
+function parseChatAllowedUserIds(raw: unknown): Record<string, number[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw)
+      .filter(([chatId, users]) => /^-?\d+$/.test(chatId) && Array.isArray(users))
+      .map(([chatId, users]) => [chatId, (users as unknown[]).filter((u): u is number => Number.isSafeInteger(u) && (u as number) > 0)]),
+  );
 }
 
 function parseExcludeWindows(value: unknown): HeartbeatExcludeWindow[] {
