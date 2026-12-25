@@ -190,6 +190,43 @@ describe("streaming preview", () => {
     expect(methods()).not.toContain("editMessageText");
   });
 
+  test("does not start for whitespace and reactions, whole or still arriving", async () => {
+    const stream = makeStreamCallback("T", CHAT - 2, 7, { intervalMs: 1 });
+    for (const c of ["\n ", "[", "rea", "ct", ":", "👌", "]", "\n", "[REACT:🔥]", " [r"]) {
+      stream.onChunk(c);
+      await Bun.sleep(5);
+    }
+    stream.onToolEvent("not shown outside verbose mode");
+    await Bun.sleep(5);
+    expect(calls).toEqual([]);
+    expect(await stream.waitForStreamMsg()).toBeNull();
+  });
+
+  test("starts as soon as there is anything else, with the text as it came", async () => {
+    for (const parts of [["[react:👌]", " ok"], ["[re", "ad me]"], ["[", "buttons: A]"], ["[react:", "]"], ["[react:a", "\nb"]]) {
+      calls.length = 0;
+      const stream = makeStreamCallback("T", CHAT - 2, 7, { intervalMs: 1 });
+      stream.onChunk(parts[0]);
+      await Bun.sleep(5);
+      expect(calls).toEqual([]);
+      stream.onChunk(parts[1]);
+      await Bun.sleep(10);
+      expect(await stream.waitForStreamMsg()).toBe(901);
+      expect(calls.filter((c) => c.method !== "sendChatAction").map((c) => c.body.text)).toEqual(["⏳", parts.join("")]);
+    }
+  });
+
+  test("tool lines in verbose mode start it whatever the text is", async () => {
+    const stream = makeStreamCallback("T", CHAT - 2, 7, { intervalMs: 1, verbose: true });
+    stream.onChunk("[react:👌]");
+    await Bun.sleep(5);
+    expect(calls).toEqual([]);
+    stream.onToolEvent("● Bash");
+    await Bun.sleep(10);
+    expect(await stream.waitForStreamMsg()).toBe(901);
+    expect(calls.at(-1)?.body.text).toBe("● Bash\n\n[react:👌]");
+  });
+
   test("no output, no preview", async () => {
     expect(await makeStreamCallback("T", CHAT - 2, 7).waitForStreamMsg()).toBeNull();
     expect(calls).toEqual([]);

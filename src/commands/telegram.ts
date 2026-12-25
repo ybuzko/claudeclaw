@@ -845,9 +845,13 @@ const MODEL_PINNED_IDS = ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5
 const MODEL_FABLE = "fable";
 const MODEL_FABLE_IDS = ["claude-fable-5-2", "claude-fable-5-1"];
 
+// Streamed text that has nothing to show yet: whitespace, whole [react:X] directives, and at
+// the end possibly the beginning of one.
+const ONLY_REACTION_SO_FAR_RE = /^\s*(?:\[react:[^\]\r\n]+\]\s*)*(?:\[(?:r(?:e(?:a(?:c(?:t(?::[^\]\r\n]*)?)?)?)?)?)?)?$/i;
+
 /**
  * Build a streaming callback using editMessageText.
- * On first chunk: send a placeholder message to get message_id.
+ * On first chunk with something to show: send a placeholder message to get message_id.
  * On subsequent chunks (throttled): edit that message with accumulated plain text.
  * In verbose mode, tool call/result lines appear above the text response.
  */
@@ -912,6 +916,8 @@ export function makeStreamCallback(
     if (finalized) return;
     const display = verbose ? getDisplay() : textAcc;
     if (!display) return;
+    // The reply may turn out to be only a reaction, which must not post anything.
+    if (!(verbose && toolLines.length) && ONLY_REACTION_SO_FAR_RE.test(textAcc)) return;
     lastSentAt = Date.now();
 
     if (!streamMsgId && !initPromise) {
@@ -2325,8 +2331,8 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
           console.error(`[Telegram] Failed to send voice ${vp} for ${label}: ${err instanceof Error ? err.message : err}`);
         }
       }
-      // Whether the response is directive-only (attachment is the output, text is empty)
-      const isDirectiveOnly = !cleanedText && (buttonRows || filePaths.length > 0 || videoPaths.length > 0 || voicePaths.length > 0 || hadVoiceDirective);
+      // Whether the response is directive-only (the attachment or reaction is the output, text is empty)
+      const isDirectiveOnly = !cleanedText && (reactionEmoji !== null || buttonRows || filePaths.length > 0 || videoPaths.length > 0 || voicePaths.length > 0 || hadVoiceDirective);
 
       if (buttonRows) {
         // Delete the stream preview before sending the button message — the
@@ -2340,7 +2346,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
         await sendMessageWithButtons(config.token, chatId, cleanedText, buttonRows, threadId);
       } else if (streamMsgId) {
         if (isDirectiveOnly) {
-          // The attachment (file / voice) IS the response — delete the stream
+          // The attachment (file / voice) or the reaction IS the response — delete the stream
           // preview so the user doesn't see "(empty response)" as a stray message.
           await callApi(config.token, "deleteMessage", {
             chat_id: chatId, message_id: streamMsgId,
@@ -2368,7 +2374,7 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
           await sendMessage(config.token, chatId, `Failed to send video: ${vidPath.split("/").pop()}`, threadId);
         }
       }
-      if (!cleanedText && !buttonRows && filePaths.length === 0 && voicePaths.length === 0 && videoPaths.length === 0 && !hadVoiceDirective && !streamMsgId) {
+      if (!cleanedText && !isDirectiveOnly && !streamMsgId) {
         await sendMessage(config.token, chatId, "(empty response)", threadId);
       }
     }
