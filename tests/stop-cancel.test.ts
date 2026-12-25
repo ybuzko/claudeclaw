@@ -223,6 +223,28 @@ describe("stop and cancel", () => {
     expect((await postsOf(chat)).at(-1)!.text).toBe("Stopped.");
   }, 20_000);
 
+  test("the global session: a web chat turn is stopped, a waiting chat message and a button press are cancelled", async () => {
+    await incoming({ message_id: 801, text: "say:" + encodeURIComponent("Pick [buttons:Yes]") });
+    const data = await until("the button", async () => (await chat.calls()).find((c) => c.body?.reply_markup?.inline_keyboard)?.body.reply_markup.inline_keyboard[0][0].callback_data);
+    const say = async (message: string) => (await fetch(`${chat.base}/api/chat`, {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + WEB_TOKEN }, body: JSON.stringify({ message }),
+    })).text();
+    const first = say("please wait");
+    await until("the turn", async () => bodies().some((p) => p.includes("please wait")));
+    const second = say("typed in the web chat");
+    const run = (await until("the run", async () => (await view("web")).runs?.[0])).ref;
+    await waitingFor(1, "web");
+    await chat.control("incoming", { callback_query: { id: "q1", from: OWNER, data, message: { message_id: 802, message_thread_id: 7, chat: { id: CHAT_ID, type: "supergroup" }, text: "Pick" } } });
+    expect((await waitingFor(2, "web")).map((w: any) => w.text)).toEqual(["typed in the web chat", "Button: Yes"]);
+
+    // The button's label is nobody's typing, so only the chat message comes back.
+    expect(await stop(run, "web")).toEqual({ ok: true, result: "stopping", cancelled: 2, texts: ["typed in the web chat"] });
+    expect(await first).toContain("Stopped");
+    expect(await second).toContain("Cancelled, not processed.");
+    await until("the reply", async () => (await chat.calls("sendMessage")).some((c) => c.body.reply_parameters?.message_id === 802));
+    expect(bodies().some((p) => /typed in the web chat|Button pressed/.test(p))).toBe(false);
+  }, 20_000);
+
   test("only the page's own request may stop or cancel", async () => {
     for (const path of ["/api/topics/stop", "/api/topics/cancel"]) {
       const body = JSON.stringify({ key: KEY, id: uuid(), run: "run:" + uuid(), entry: uuid() });

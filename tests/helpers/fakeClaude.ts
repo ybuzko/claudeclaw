@@ -14,6 +14,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
+const cwd = process.cwd();
 const args = process.argv.slice(2);
 const after = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
 const prompt = after("-p") ?? "";
@@ -81,7 +82,10 @@ await step();
 if (!/\bhush\b/.test(prompt)) assistant({ type: "text", text: "Let me check." });
 await step();
 await tool("Bash", { command: "ls -la", description: "List files" }, "total 3\nREADME.md\nsrc");
-while (/\bwait\b/.test(prompt) && !existsSync(join(process.cwd(), "release"))) await Bun.sleep(20);
+while (/\bwait\b/.test(prompt) && !existsSync(join(cwd, "release"))) {
+  if (!existsSync(cwd)) process.exit(1); // the test is over and its directory gone
+  await Bun.sleep(20);
+}
 await step();
 await tool("Read", { file_path: "/work/README.md" }, "# Title\ntext");
 await step();
