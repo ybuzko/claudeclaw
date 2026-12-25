@@ -33,7 +33,9 @@ export interface StartWebUiOptions {
     message: string,
     onChunk: (text: string) => void,
     onUnblock: () => void,
-    onAgentEvent: (ev: import("../runner").AgentStreamEvent) => void
+    onAgentEvent: (ev: import("../runner").AgentStreamEvent) => void,
+    /** What was typed and attached, without the file contents that `message` carries. */
+    typed: { text: string; attachments: string[] }
   ) => Promise<void>;
   /** Delivers a message written on the page to a Telegram topic. Absent: topics are read-only. */
   onTopicMessage?: import("./services/topicSend").DeliverMessage;

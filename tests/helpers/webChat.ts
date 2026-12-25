@@ -41,6 +41,10 @@ export interface WebChat {
   /** GET/POST with the token in the Authorization header. */
   get(path: string): Promise<{ status: number; body: any }>;
   send(body: unknown, headers?: Record<string, string>): Promise<{ status: number; body: any }>;
+  /** POST of a JSON body to any path, with the token. */
+  post(path: string, body: unknown): Promise<{ status: number; body: any }>;
+  /** Kills the server and starts it again on the same files. The fake Telegram starts empty. */
+  restart(): Promise<void>;
   /** Everything the bot asked of Telegram, optionally one method. */
   calls(method?: string): Promise<{ method: string; body: any; at: number }[]>;
   control(name: "refuse" | "delay" | "incoming" | "reload", body: string | object): Promise<void>;
@@ -89,7 +93,7 @@ export async function startWebChat(opts: { topics: SeedTopic[]; port?: number; e
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && k !== "CLAUDECODE") env[k] = v;
   const logFile = join(dir, "server.log");
-  const proc = Bun.spawn([process.execPath, join(import.meta.dir, "webChatServer.ts")], {
+  const spawn = () => Bun.spawn([process.execPath, join(import.meta.dir, "webChatServer.ts")], {
     cwd: project,
     env: {
       ...env, PATH: bin + ":" + env.PATH, CLAUDE_CONFIG_DIR: configDir, LONGJOB_STATE_DIR: join(dir, "longjobs"), LONGJOB_SYSTEMCTL: "/bin/false",
@@ -99,12 +103,19 @@ export async function startWebChat(opts: { topics: SeedTopic[]; port?: number; e
   });
   const log = () => [logFile, join(dir, "server.err")].map((f) => (existsSync(f) ? readFileSync(f, "utf8") : "")).join("");
   let fakePort = 0;
-  for (let i = 0; i < 400 && !fakePort; i++) {
-    await Bun.sleep(25);
-    fakePort = Number(/^ready (\d+)$/m.exec(log())?.[1] ?? 0);
-    if (proc.exitCode !== null) break;
-  }
-  if (!fakePort) { proc.kill(); throw new Error("test server did not start:\n" + log()); }
+  let proc: ReturnType<typeof spawn>;
+  const boot = async () => {
+    rmSync(logFile, { force: true });
+    fakePort = 0;
+    proc = spawn();
+    for (let i = 0; i < 400 && !fakePort; i++) {
+      await Bun.sleep(25);
+      fakePort = Number(/^ready (\d+)$/m.exec(log())?.[1] ?? 0);
+      if (proc.exitCode !== null) break;
+    }
+    if (!fakePort) { proc.kill(); throw new Error("test server did not start:\n" + log()); }
+  };
+  await boot();
 
   const base = `http://127.0.0.1:${port}`;
   const auth = { Authorization: "Bearer " + WEB_TOKEN };
@@ -114,6 +125,12 @@ export async function startWebChat(opts: { topics: SeedTopic[]; port?: number; e
     transcript: (thread) => join(transcripts, ids.get(thread) + ".jsonl"),
     get: async (path) => answer(await fetch(base + path, { headers: auth })),
     send: async (body, headers) => answer(await fetch(base + "/api/topics/send", { method: "POST", headers: headers ?? { ...auth, "Content-Type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body) })),
+    post: async (path, body) => answer(await fetch(base + path, { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify(body) })),
+    async restart() {
+      proc.kill("SIGKILL");
+      await proc.exited;
+      await boot();
+    },
     calls: async (method) => ((await (await fetch(`http://127.0.0.1:${fakePort}/calls`)).json()) as any[]).filter((c) => !method || c.method === method),
     control: async (name, body) => void (await fetch(`http://127.0.0.1:${fakePort}/${name}`, { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) })),
     prompts: () => {

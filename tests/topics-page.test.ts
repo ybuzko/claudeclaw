@@ -79,7 +79,7 @@ describe("Chats page markup", () => {
     expect(view).not.toMatch(/\son[a-z]+\s*=/i);
     expect(view).not.toMatch(/javascript:/i);
     const buttons = view.match(/<button\b[^>]*>/g) ?? [];
-    expect(buttons.map((b) => /id="([^"]*)"/.exec(b)?.[1])).toEqual(["chat-topic-new", "chat-topic-send"]);
+    expect(buttons.map((b) => /id="([^"]*)"/.exec(b)?.[1])).toEqual(["chat-topic-new", "chat-topic-stop", "chat-topic-send"]);
     // Same for the list.
     const list = between('<div id="chat-list-view"', '<div id="chat-topic-view"');
     expect(list).not.toMatch(/<(form|input|textarea|select|button)\b/i);
@@ -101,15 +101,15 @@ describe("Chats page markup", () => {
     expect(script).not.toMatch(/\b(loadSessions|browseSession|loadBrowseMessages)\b/);
   });
 
-  test("chats script only uses the topic endpoints, writes only through send, and never builds HTML from data", () => {
+  test("chats script only uses the topic endpoints, writes only through send, stop and cancel, and never builds HTML from data", () => {
     const chats = chatsScript();
     expect(chats).toContain('fetch("/api/topics")');
     expect(chats).toContain('"/api/topics/messages?key=" + encodeURIComponent(');
     expect(chats).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-    expect(chats.match(/method\s*:.*/g)).toEqual(['method: "POST",']);
+    expect(chats.match(/method\s*:\s*"\w+"/g)).toEqual(['method: "POST"', 'method: "POST"']);
     expect(chats).toMatch(/fetch\("\/api\/topics\/send", \{\s*method: "POST"/);
     const endpoints = chats.match(/"\/api\/[^"?]*/g) ?? [];
-    expect(new Set(endpoints)).toEqual(new Set(['"/api/topics', '"/api/topics/messages', '"/api/topics/activity', '"/api/topics/send']));
+    expect(new Set(endpoints)).toEqual(new Set(['"/api/topics', '"/api/topics/messages', '"/api/topics/activity', '"/api/topics/send', '"/api/topics/stop', '"/api/topics/cancel']));
   });
 
   test("nothing client-side rebuilds a 'topic <id>' title", () => {

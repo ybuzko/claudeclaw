@@ -6,11 +6,15 @@
  *   "boom"  exit with an error before anything is written
  *   "say:a~b/c"  no tool calls: message "ab" arrives in two parts, then message "c", which is the
  *           result. Parts are URI-encoded. "mute:c" gives the result without streaming it.
+ *   "hush"  no text before the first tool call
+ * On SIGINT it ends like the real one: a note in the transcript, an error result, exit code 0.
+ *   "int:limit" / "int:stale"  ends with a rate limit / an unknown session instead, which start retries
  * FAKE_STEP_MS pauses between the steps, for watching a turn stream in a browser.
  */
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
+const cwd = process.cwd();
 const args = process.argv.slice(2);
 const after = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
 const prompt = after("-p") ?? "";
@@ -60,13 +64,28 @@ if (scripted) {
   out({ type: "result", subtype: "success", is_error: false, result: text, session_id: session, usage: { input_tokens: 1, output_tokens: 1 } });
   process.exit(0);
 }
+const onInterrupt = /\bint:(\w+)/.exec(prompt)?.[1];
+process.on("SIGINT", () => {
+  if (onInterrupt === "stale") {
+    console.error("No conversation found with session ID: " + session);
+    process.exit(1);
+  }
+  write("user", { role: "user", content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] });
+  out(onInterrupt === "limit"
+    ? { type: "result", subtype: "success", is_error: true, result: "You've hit your limit", session_id: session }
+    : { type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools", session_id: session });
+  process.exit(onInterrupt === "limit" ? 1 : 0);
+});
 await step();
 assistant({ type: "thinking", thinking: "The question is short, so a quick look at the files is enough.", signature: "x" });
 await step();
-assistant({ type: "text", text: "Let me check." });
+if (!/\bhush\b/.test(prompt)) assistant({ type: "text", text: "Let me check." });
 await step();
 await tool("Bash", { command: "ls -la", description: "List files" }, "total 3\nREADME.md\nsrc");
-while (/\bwait\b/.test(prompt) && !existsSync(join(process.cwd(), "release"))) await Bun.sleep(20);
+while (/\bwait\b/.test(prompt) && !existsSync(join(cwd, "release"))) {
+  if (!existsSync(cwd)) process.exit(1); // the test is over and its directory gone
+  await Bun.sleep(20);
+}
 await step();
 await tool("Read", { file_path: "/work/README.md" }, "# Title\ntext");
 await step();

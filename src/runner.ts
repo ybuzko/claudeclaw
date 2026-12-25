@@ -34,6 +34,9 @@ import { selectModel } from "./model-router";
 import { recordResult, abortReason, clearSession, startSession } from "./watchdog";
 import { getPluginManager, type EventContext } from "./plugins";
 import { beginLiveRun, classifyRunKind, endLiveRun, updateLiveRun, type LiveRunInit } from "./liveRuns";
+import { closeRunControl, openRunControl, terminateAndWaitForExit, type RunControl } from "./runControl";
+import { enqueue, openTicket, type Ticket } from "./turnQueue";
+import { withInterruptedLine } from "./interrupted";
 import { combineAttemptUsages, freshTranscriptSnapshot, readTranscriptUsage, snapshotTranscript, usageFromAttempt, type TurnUsage } from "./turnUsage";
 
 const LOGS_DIR = join(process.cwd(), ".claude/claudeclaw/logs");
@@ -170,7 +173,14 @@ export interface RunResult {
   stderr: string;
   exitCode: number;
   usage?: TurnUsage | null;
+  /** The user stopped the turn. Neither a success nor an error; `exitCode` is STOPPED_EXIT_CODE. */
+  stopped?: boolean;
+  /** The user cancelled the message while it was waiting: there was no turn. */
+  cancelled?: boolean;
 }
+
+/** What a shell reports for a command ended by Ctrl+C. */
+export const STOPPED_EXIT_CODE = 130;
 
 export interface AgentStreamEvent {
   type: "spawn" | "done";
@@ -260,14 +270,6 @@ export function markRateLimitNotified(): void {
   rateLimitNotified = true;
 }
 
-// Serial queue — prevents concurrent --resume on the same session
-// Global queue for non-thread messages (backward compatible)
-// Reset to a fresh resolved promise after each task to avoid holding
-// references to every previous result (memory leak).
-let globalQueue: Promise<unknown> = Promise.resolve();
-// Per-thread queues — each thread runs independently in parallel
-const threadQueues = new Map<string, Promise<unknown>>();
-
 // Counter of concurrently-running main-queue sessions (per-thread queues run in parallel)
 let mainRunCount = 0;
 
@@ -296,6 +298,24 @@ function currentRunKey(): string {
 // cwd they actually use. These wrappers never throw: the registry is observability
 // only and must not be able to break a run.
 const liveRunStore = new AsyncLocalStorage<string | undefined>();
+
+// The stop control of the current run (src/runControl.ts) and the ticket it was queued with.
+const runControlStore = new AsyncLocalStorage<RunControl | undefined>();
+const ticketStore = new AsyncLocalStorage<Ticket | undefined>();
+
+/** Runs a turn as a live run that can be stopped, for exactly as long as it executes. */
+async function asLiveRun<T>(init: LiveRunInit, turn: () => Promise<T>): Promise<T> {
+  const liveId = liveBegin(init);
+  const control = liveId ? openRunControl(liveId) : undefined;
+  const ticket = ticketStore.getStore();
+  if (ticket) ticket.runId = liveId;
+  try {
+    return await liveRunStore.run(liveId, () => runControlStore.run(control, turn));
+  } finally {
+    if (liveId) closeRunControl(liveId);
+    liveEnd(liveId);
+  }
+}
 
 function liveBegin(init: LiveRunInit): string | undefined {
   try { return beginLiveRun(init); } catch { return undefined; }
@@ -333,18 +353,6 @@ function persistRunCount(): void {
     mkdirSync(dirname(ACTIVE_RUNS_FILE), { recursive: true });
     writeFileSync(ACTIVE_RUNS_FILE, String(mainRunCount));
   } catch {}
-}
-
-function enqueue<T>(fn: () => Promise<T>, threadId?: string): Promise<T> {
-  if (threadId) {
-    const current = threadQueues.get(threadId) ?? Promise.resolve();
-    const task = current.then(fn, fn);
-    threadQueues.set(threadId, task.then(() => {}, () => {}));
-    return task;
-  }
-  const task = globalQueue.then(fn, fn);
-  globalQueue = task.then(() => {}, () => {});
-  return task;
 }
 
 // Track active main-queue subprocesses so /kill targets them exclusively.
@@ -437,34 +445,7 @@ function buildChildEnv(baseEnv: Record<string, string>, model: string, api: stri
   return childEnv;
 }
 
-/** Give a timed-out child a bounded chance to flush its transcript before reading usage. */
-export async function terminateAndWaitForExit(
-  proc: { kill: (signal: "SIGTERM" | "SIGKILL") => unknown; exited: Promise<unknown> },
-  graceMs = 5000,
-  settleMs = 500,
-): Promise<boolean> {
-  try { proc.kill("SIGTERM"); } catch {}
-  let graceTimer: ReturnType<typeof setTimeout> | undefined;
-  const exited = proc.exited.then(() => true, () => true);
-  const endedDuringGrace = await Promise.race([
-    exited,
-    new Promise<false>((resolve) => {
-      graceTimer = setTimeout(() => {
-        try { proc.kill("SIGKILL"); } catch {}
-        resolve(false);
-      }, graceMs);
-    }),
-  ]);
-  if (graceTimer) clearTimeout(graceTimer);
-  if (endedDuringGrace) return true;
-  let settleTimer: ReturnType<typeof setTimeout> | undefined;
-  const endedAfterKill = await Promise.race([
-    exited,
-    new Promise<false>((resolve) => { settleTimer = setTimeout(() => resolve(false), settleMs); }),
-  ]);
-  if (settleTimer) clearTimeout(settleTimer);
-  return endedAfterKill;
-}
+export { terminateAndWaitForExit };
 
 /**
  * Resolve the subprocess timeout (in ms) for a given invocation category.
@@ -545,6 +526,8 @@ async function runClaudeOnce(
   const args = [...baseArgs];
   const normalizedModel = model.trim().toLowerCase();
   if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
+  const control = runControlStore.getStore();
+  if (control?.stopping) return { rawStdout: "", stderr: "", exitCode: STOPPED_EXIT_CODE };
 
   const proc = Bun.spawn(args, {
     stdout: "pipe",
@@ -554,6 +537,8 @@ async function runClaudeOnce(
   });
 
   trackProc(proc);
+  const resumeAt = baseArgs.indexOf("--resume");
+  control?.attach(proc, resumeAt >= 0 ? baseArgs[resumeAt + 1] : undefined);
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => reject(new Error(`Claude session timed out after ${timeoutMs / 1000}s`)), timeoutMs);
@@ -566,10 +551,11 @@ async function runClaudeOnce(
         collectStream(proc.stderr as ReadableStream<Uint8Array>, MAX_OUTPUT_BYTES),
       ]),
       timeoutPromise,
+      ...(control ? [control.gone.then(() => ["", ""])] : []),
     ]) as [string, string];
 
     if (timeoutId) clearTimeout(timeoutId);
-    await proc.exited;
+    if (!control?.stopping) await proc.exited;
     mainActiveProcs.delete(proc);
 
     return {
@@ -621,6 +607,8 @@ async function runClaudeStream(
   const resumedId = resumeIndex >= 0 ? args[resumeIndex + 1] : undefined;
   const transcriptStart = resumedId ? await snapshotTranscript(workspace, resumedId, env) : null;
   const startedAt = Date.now();
+  const control = runControlStore.getStore();
+  if (control?.stopping) return { rawStdout: "", stderr: "", exitCode: STOPPED_EXIT_CODE, sessionId: resumedId, usage: null };
 
   const proc = Bun.spawn(args, {
     stdout: "pipe",
@@ -630,6 +618,7 @@ async function runClaudeStream(
   });
 
   trackProc(proc);
+  control?.attach(proc, resumedId);
   // Each attempt (primary, fallback, fresh retry) reports what it actually runs with.
   livePatch({ model, cwd: workspace, sessionId: resumedId });
   let sessionId: string | undefined;
@@ -668,9 +657,11 @@ async function runClaudeStream(
           if ((event.type === "system" || event.type === "result") && typeof event.session_id === "string") {
             sessionId = event.session_id;
             livePatch({ sessionId });
+            control?.started(sessionId);
           }
           if (event.type === "result") {
             resultEvent = event;
+            control?.finished(event.is_error !== true && !RATE_LIMIT_PATTERN.test(String(event.result ?? "")));
             if (typeof event.result === "string") resultText = event.result;
           }
           // Emit streaming callbacks if provided
@@ -719,9 +710,11 @@ async function runClaudeStream(
         if ((event.type === "system" || event.type === "result") && typeof event.session_id === "string") {
           sessionId = event.session_id;
           livePatch({ sessionId });
+          control?.started(sessionId);
         }
         if (event.type === "result") {
           resultEvent = event;
+          control?.finished(event.is_error !== true && !RATE_LIMIT_PATTERN.test(String(event.result ?? "")));
           if (typeof event.result === "string") resultText = event.result;
         }
       } catch {}
@@ -741,9 +734,11 @@ async function runClaudeStream(
     await Promise.race([
       Promise.all([readStdout(), readStderr()]),
       timeoutPromise,
+      ...(control ? [control.gone] : []),
     ]);
     if (streamJsonTimeoutId) clearTimeout(streamJsonTimeoutId);
-    await proc.exited;
+    // A stopped process has had SIGKILL by now at the latest.
+    await (control?.stopping ? control.gone : proc.exited);
     mainActiveProcs.delete(proc);
     return { rawStdout: resultText, stderr: stderr.trim(), exitCode: proc.exitCode ?? 1, sessionId, usage: await readUsage(), contextWindow: windowTracker.contextWindow };
   } catch (err) {
@@ -1195,20 +1190,18 @@ export async function compactCurrentThreadSession(
 // (queued runs are not listed), then delegates to execClaudeTurn unchanged.
 async function execClaude(...turnArgs: Parameters<typeof execClaudeTurn>): Promise<RunResult> {
   const [name, , threadId, modelOverride, , agentName, timeoutCategory] = turnArgs;
-  const liveId = liveBegin({
-    // Cron jobs pass their own name as the run name; the timeout category identifies them.
-    kind: timeoutCategory === "job" ? "job" : classifyRunKind(name, threadId),
-    name,
-    threadId,
-    agentName,
-    model: modelOverride ?? "",
-    cwd: process.cwd(),
-  });
-  try {
-    return await liveRunStore.run(liveId, () => execClaudeTurn(...turnArgs));
-  } finally {
-    liveEnd(liveId);
-  }
+  return asLiveRun(
+    {
+      // Cron jobs pass their own name as the run name; the timeout category identifies them.
+      kind: timeoutCategory === "job" ? "job" : classifyRunKind(name, threadId),
+      name,
+      threadId,
+      agentName,
+      model: modelOverride ?? "",
+      cwd: process.cwd(),
+    },
+    () => execClaudeTurn(...turnArgs),
+  );
 }
 
 async function execClaudeTurn(
@@ -1223,6 +1216,7 @@ async function execClaudeTurn(
   onToolEvent?: (line: string) => void
 ): Promise<RunResult> {
   const runKey = toRunKey(threadId);
+  const control = runControlStore.getStore();
   incrementRunCount(runKey);
   try {
   await mkdir(LOGS_DIR, { recursive: true });
@@ -1293,7 +1287,8 @@ async function execClaudeTurn(
   // blocking until all spawned agents finish. --verbose is required for stream-json in
   // print (-p) mode. Session ID is captured from the system/init event; the final result
   // text comes from the result event — no separate output format needed for new vs resumed.
-  const args = [CLAUDE_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+  const turnPrompt = isNew ? prompt : withInterruptedLine(prompt, existing.sessionId);
+  const args = [CLAUDE_EXECUTABLE, "-p", turnPrompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
 
   if (!isNew) {
     args.push("--resume", existing.sessionId);
@@ -1334,6 +1329,8 @@ async function execClaudeTurn(
   const baseEnv = cleanSpawnEnv();
   const spawnCwd = agentName ? await ensureAgentDir(agentName) : undefined;
   const attemptUsages: Array<TurnUsage | null> = [];
+  // Once the user has stopped the turn, none of the retries below may run.
+  const mayRetry = () => !control?.stopping;
   const runStream = async (...streamArgs: Parameters<typeof runClaudeStream>) => {
     const attempt = await runClaudeStream(...streamArgs);
     attemptUsages.push(attempt.usage);
@@ -1344,12 +1341,13 @@ async function execClaudeTurn(
   const primaryRateLimit = extractRateLimitMessage(exec.rawStdout, exec.stderr);
   let usedFallback = false;
 
-  if (primaryRateLimit && hasModelConfig(fallbackConfig) && !sameModelConfig(primaryConfig, fallbackConfig)) {
+  if (mayRetry() && primaryRateLimit && hasModelConfig(fallbackConfig) && !sameModelConfig(primaryConfig, fallbackConfig)) {
     console.warn(
       `[${new Date().toLocaleTimeString()}] Claude limit reached; retrying with fallback${fallbackConfig.model ? ` (${fallbackConfig.model})` : ""}...`
     );
     const fallbackSession = await getFallbackSession(agentName, threadId);
-    const fallbackArgs = [CLAUDE_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+    const fallbackPrompt = fallbackSession ? withInterruptedLine(prompt, fallbackSession.sessionId) : prompt;
+    const fallbackArgs = [CLAUDE_EXECUTABLE, "-p", fallbackPrompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
     if (fallbackSession) {
       fallbackArgs.push("--resume", fallbackSession.sessionId);
     }
@@ -1361,7 +1359,7 @@ async function execClaudeTurn(
     let fallbackRateLimit = extractRateLimitMessage(exec.rawStdout, exec.stderr);
 
     // If the fallback resumed a corrupted session, reset it and retry fresh.
-    if (!fallbackRateLimit && fallbackSession && exec.exitCode !== 0 && SIGNATURE_ERROR.test(exec.rawStdout + exec.stderr)) {
+    if (mayRetry() && !fallbackRateLimit && fallbackSession && exec.exitCode !== 0 && SIGNATURE_ERROR.test(exec.rawStdout + exec.stderr)) {
       await resetFallbackSession(agentName, threadId);
       const flabel = threadId ? ` (thread ${threadId.slice(0, 8)})` : agentName ? ` (agent ${agentName})` : "";
       console.warn(
@@ -1393,7 +1391,7 @@ async function execClaudeTurn(
 
   // Auto-detect corrupted primary session from thinking block signature mismatch.
   // Gated on !usedFallback — fallback corruption is handled inside the fallback block above.
-  if (exitCode !== 0 && !isNew && !usedFallback && SIGNATURE_ERROR.test(rawStdout + stderr)) {
+  if (mayRetry() && exitCode !== 0 && !isNew && !usedFallback && SIGNATURE_ERROR.test(rawStdout + stderr)) {
     if (threadId) {
       await removeThreadSession(threadId);
     } else if (agentName) {
@@ -1437,6 +1435,7 @@ async function execClaudeTurn(
   // Back up the dead ID, drop --resume, and retry as a new session so the
   // user isn't permanently stuck.
   if (
+    mayRetry() &&
     !isNew &&
     exitCode !== 0 &&
     existing &&
@@ -1474,6 +1473,8 @@ async function execClaudeTurn(
     recoveredFromStale = true;
   }
 
+  // Only a timeout still has a retry ahead of it; after anything else there is nothing left to stop.
+  if (control && !control.stopping && exitCode !== 124) control.over = true;
   const rateLimitMessage = extractRateLimitMessage(rawStdout, stderr);
 
   if (rateLimitMessage) {
@@ -1523,12 +1524,18 @@ async function execClaudeTurn(
   };
   await saveContextWindow(exec.contextWindow);
 
-  const result: RunResult = {
-    stdout,
-    stderr,
-    exitCode,
-    usage: combineAttemptUsages(attemptUsages),
-  };
+  // Stopped: whatever Claude's exit code was (0, after SIGINT), it says nothing about the turn.
+  const stoppedResult = (): RunResult => ({
+    stdout: "", stderr: "Stopped by the user", exitCode: STOPPED_EXIT_CODE, stopped: true, usage: combineAttemptUsages(attemptUsages),
+  });
+  if (control?.stopping) {
+    exitCode = STOPPED_EXIT_CODE;
+    stdout = "";
+    stderr = "Stopped by the user";
+  }
+  const result: RunResult = control?.stopping
+    ? stoppedResult()
+    : { stdout, stderr, exitCode, usage: combineAttemptUsages(attemptUsages) };
 
   // Plugins: agent_end — fire-and-forget, does not block response
   if (pm && exitCode === 0) {
@@ -1561,7 +1568,7 @@ async function execClaudeTurn(
   // state collisions when a new session fails before its real ID is known.
   const trackingId = sessionId !== "unknown" ? sessionId : null;
   if (trackingId) {
-    if (exitCode === 0) {
+    if (exitCode === 0 || result.stopped) {
       clearSession(trackingId);
     } else {
       recordResult(trackingId, exitCode);
@@ -1569,7 +1576,8 @@ async function execClaudeTurn(
       if (reason) {
         console.warn(`[${new Date().toLocaleTimeString()}] ${reason}`);
         clearSession(trackingId);
-        return result;
+        if (control && !control.stopping) control.over = true;
+        return control?.stopping ? stoppedResult() : result;
       }
       // Non-timeout, non-zero exits: counter is already reset by recordResult.
       // Do NOT clearSession here — that would reset startedAt and weaken maxRuntimeSeconds.
@@ -1577,7 +1585,7 @@ async function execClaudeTurn(
   }
 
   // --- Auto-compact on timeout (exit 124) ---
-  if (COMPACT_TIMEOUT_ENABLED && exitCode === 124 && !isNew && existing && !recoveredFromStale) {
+  if (mayRetry() && COMPACT_TIMEOUT_ENABLED && exitCode === 124 && !isNew && existing && !recoveredFromStale) {
     emitCompactEvent({ type: "auto-compact-start" });
     const compactEnv = buildChildEnv(baseEnv, primaryConfig.model, primaryConfig.api);
     const compactStart = await snapshotTranscript(spawnCwd ?? process.cwd(), existing.sessionId, compactEnv);
@@ -1597,6 +1605,7 @@ async function execClaudeTurn(
       ? usageFromAttempt(null, await readTranscriptUsage(compactStart), Date.now() - compactStartedAt)
       : null);
     result.usage = combineAttemptUsages(attemptUsages);
+    if (control?.stopping) return stoppedResult();
     emitCompactEvent({ type: "auto-compact-done", success: compactOk });
     if (compactOk && pm) pm.emitAsync("after_compaction", {}, ctx);
 
@@ -1604,6 +1613,8 @@ async function execClaudeTurn(
       console.log(`[${new Date().toLocaleTimeString()}] Retrying ${name} after compact...`);
       const retryExec = await runStream(args, primaryConfig.model, primaryConfig.api, baseEnv, timeoutMs, spawnCwd);
       await saveContextWindow(retryExec.contextWindow);
+      if (control?.stopping) return stoppedResult();
+      if (control) control.over = true;
       const retryResult: RunResult = {
         stdout: retryExec.rawStdout,
         stderr: retryExec.stderr,
@@ -1642,7 +1653,8 @@ async function execClaudeTurn(
     }
   }
 
-  return result;
+  if (control && !control.stopping) control.over = true;
+  return control?.stopping ? stoppedResult() : result;
   } finally {
     decrementRunCount(runKey);
   }
@@ -1659,25 +1671,23 @@ export async function run(
   onChunk?: (text: string) => void,
   onToolEvent?: (line: string) => void,
   /** Called when the run leaves its queue and starts executing. */
-  onStart?: () => void
+  onStart?: () => void,
+  /** The message this turn is for, when it has been waiting since before this call. */
+  ticket: Ticket = openTicket({ threadId, agentName }, { person: false, name, text: prompt })
 ): Promise<RunResult> {
   return enqueue(
-    () => runKeyStore.run(toRunKey(threadId), () => {
+    ticket,
+    () => runKeyStore.run(toRunKey(threadId), () => ticketStore.run(ticket, () => {
       try { onStart?.(); } catch {}
       return execClaude(name, prompt, threadId, modelOverride, timeoutMs, agentName, timeoutCategory, onChunk, onToolEvent);
-    }),
-    threadId,
+    })),
+    () => ({ stdout: "", stderr: "Cancelled by the user", exitCode: STOPPED_EXIT_CODE, cancelled: true }),
   );
 }
 
 // Web-chat path: same live-view registration as execClaude, around streamClaudeTurn.
 async function streamClaude(...turnArgs: Parameters<typeof streamClaudeTurn>): Promise<void> {
-  const liveId = liveBegin({ kind: classifyRunKind(turnArgs[0]), name: turnArgs[0], model: "", cwd: process.cwd() });
-  try {
-    return await liveRunStore.run(liveId, () => streamClaudeTurn(...turnArgs));
-  } finally {
-    liveEnd(liveId);
-  }
+  return asLiveRun({ kind: classifyRunKind(turnArgs[0]), name: turnArgs[0], model: "", cwd: process.cwd() }, () => streamClaudeTurn(...turnArgs));
 }
 
 async function streamClaudeTurn(
@@ -1712,7 +1722,8 @@ async function streamClaudeTurn(
   // stream-json gives us events as they happen — text before tool calls,
   // so we can unblock the UI as soon as Claude acknowledges, not after sub-agents finish.
   // --verbose is required for stream-json to produce output in -p (print) mode.
-  const args = [CLAUDE_EXECUTABLE, "-p", prompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
+  const turnPrompt = existing ? withInterruptedLine(prompt, existing.sessionId) : prompt;
+  const args = [CLAUDE_EXECUTABLE, "-p", turnPrompt, "--output-format", "stream-json", "--verbose", ...securityArgs];
 
   if (existing) args.push("--resume", existing.sessionId);
 
@@ -1746,11 +1757,27 @@ async function streamClaudeTurn(
 
   console.log(`[${new Date().toLocaleTimeString()}] Running: ${name} (stream-json, session: ${existing?.sessionId?.slice(0, 8) ?? "new"})`);
 
+  const control = runControlStore.getStore();
+  const sayStopped = () => {
+    onChunk(textEmitted ? "\n\nStopped" : "Stopped.");
+    maybeUnblock();
+  };
+  let unblocked = false;
+  let textEmitted = false;
+  const maybeUnblock = () => {
+    if (!unblocked) {
+      unblocked = true;
+      onUnblock();
+    }
+  };
+  if (control?.stopping) return sayStopped();
+
   const proc = Bun.spawn(args, {
     stdout: "pipe",
     stderr: "pipe",
     env: childEnv,
   });
+  control?.attach(proc, existing?.sessionId);
 
   // Collect stderr in the background so it doesn't back-pressure the process.
   // We need it after proc.exited for stale session detection.
@@ -1759,22 +1786,15 @@ async function streamClaudeTurn(
   const reader = proc.stdout.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  let unblocked = false;
-  let textEmitted = false;
   let sessionId = existing?.sessionId;
   const windowTracker = new ContextWindowTracker();
   // Track pending Agent tool calls: tool_use_id → description
   const pendingAgents = new Map<string, string>();
 
-  const maybeUnblock = () => {
-    if (!unblocked) {
-      unblocked = true;
-      onUnblock();
-    }
-  };
-
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await (control
+      ? Promise.race([reader.read(), control.gone.then(() => ({ done: true, value: undefined }))])
+      : reader.read());
     if (done) break;
     buf += decoder.decode(value, { stream: true });
 
@@ -1792,7 +1812,10 @@ async function streamClaudeTurn(
         if (event.type === "system" && (event.subtype === "init" || event.session_id)) {
           // Capture session ID for new sessions
           const sid = event.session_id as string | undefined;
-          if (typeof sid === "string") livePatch({ sessionId: sid });
+          if (typeof sid === "string") {
+            livePatch({ sessionId: sid });
+            control?.started(sid);
+          }
           if (sid && !existing) {
             await createSession(sid);
             sessionId = sid;
@@ -1851,6 +1874,7 @@ async function streamClaudeTurn(
         } else if (event.type === "result") {
           // Final result event — emit text as fallback if no assistant text was seen
           const resultText = (event as Record<string, unknown>).result as string | undefined;
+          control?.finished(event.is_error !== true);
           if (resultText && !textEmitted) {
             onChunk(resultText);
           }
@@ -1865,11 +1889,12 @@ async function streamClaudeTurn(
     try { windowTracker.observe(JSON.parse(buf)); } catch {}
   }
 
-  await proc.exited;
-  const stderrText = await stderrPromise;
+  await (control?.stopping ? control.gone : proc.exited);
+  const stderrText = control?.stopping ? "" : await stderrPromise;
 
   // --- Stale session recovery (stream path) ---
   if (
+    !control?.stopping &&
     existing &&
     !textEmitted &&
     (proc.exitCode ?? 0) !== 0 &&
@@ -1884,11 +1909,14 @@ async function streamClaudeTurn(
     return;
   }
 
+  if (control?.stopping) sayStopped();
+  else if (control) control.over = true;
+
   // Ensure unblock fires even if something unexpected happened
   maybeUnblock();
 
   // Plugins: agent_end
-  if (streamPm) streamPm.emitAsync("agent_end", { messages: [] }, streamCtx);
+  if (streamPm && !control?.stopping) streamPm.emitAsync("agent_end", { messages: [] }, streamCtx);
 
   if (sessionId && windowTracker.contextWindow) await setContextWindow(sessionId, windowTracker.contextWindow);
 
@@ -1903,9 +1931,16 @@ export async function streamUserMessage(
   prompt: string,
   onChunk: (text: string) => void,
   onUnblock: () => void,
-  onAgentEvent?: (ev: AgentStreamEvent) => void
+  onAgentEvent?: (ev: AgentStreamEvent) => void,
+  /** What was typed and attached, as the page shows it while the message waits. */
+  typed: { text: string; attachments: string[] } = { text: prompt, attachments: [] }
 ): Promise<void> {
-  return enqueue(() => streamClaude(name, prefixUserMessageWithClock(prompt), onChunk, onUnblock, onAgentEvent));
+  const ticket = openTicket({}, { person: true, source: "web", mine: true, name, ...typed });
+  return enqueue(
+    ticket,
+    () => ticketStore.run(ticket, () => streamClaude(name, prefixUserMessageWithClock(prompt), onChunk, onUnblock, onAgentEvent)),
+    () => { onChunk("Cancelled, not processed."); onUnblock(); },
+  );
 }
 
 function prefixUserMessageWithClock(prompt: string): string {
@@ -1927,9 +1962,10 @@ export async function runUserMessage(
   onChunk?: (text: string) => void,
   onToolEvent?: (line: string) => void,
   modelOverride?: string,
-  onStart?: () => void
+  onStart?: () => void,
+  ticket?: Ticket
 ): Promise<RunResult> {
-  return run(name, prefixUserMessageWithClock(prompt), threadId, modelOverride, undefined, agentName, undefined, onChunk, onToolEvent, onStart);
+  return run(name, prefixUserMessageWithClock(prompt), threadId, modelOverride, undefined, agentName, undefined, onChunk, onToolEvent, onStart, ticket);
 }
 
 // Path where Claude Code stores session JSONL transcripts for this project

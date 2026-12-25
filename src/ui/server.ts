@@ -15,12 +15,34 @@ import { handleInject, parseInjectBody } from "./services/inject";
 import { buildLiveList, readLiveTranscript } from "./services/live";
 import { findSendTarget, listTopics, readTopicActivity, readTopicMessages } from "./services/topics";
 import { MAX_SEND_CHARS, sendToTopic } from "./services/topicSend";
+import { cancelInTopic, stopTopic } from "./services/topicControl";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 
 /** Largest accepted body of a message to a topic: the text limit in any encoding, and some JSON around it. */
 // A character takes at most 6 bytes in JSON (\uXXXX); the rest is for the key and id.
 const MAX_SEND_BODY_BYTES = MAX_SEND_CHARS * 6 + 8 * 1024;
+
+/**
+ * The body of a request that controls the agent. Such a request is held to more than the rest: the
+ * token only counts in the Authorization header (a link or a form cannot set it), and the body has
+ * to be JSON (which a cross-site page cannot send without a preflight nobody answers).
+ */
+async function readPageRequest(req: Request, token: string): Promise<{ value: unknown } | Response> {
+  if (!checkHeaderToken(req, token)) return json({ ok: false, error: "unauthorized" }, 401);
+  const site = req.headers.get("sec-fetch-site");
+  if (site && site !== "same-origin" && site !== "none") return json({ ok: false, error: "cross-site request" }, 403);
+  if (!/^application\/json\s*(?:;|$)/i.test(req.headers.get("content-type") ?? "")) {
+    return json({ ok: false, error: "expected application/json" }, 415);
+  }
+  try {
+    const raw = await req.text();
+    if (Buffer.byteLength(raw) > MAX_SEND_BODY_BYTES) return json({ ok: false, error: "message is too long. Send the text as a file in Telegram instead." }, 413);
+    return { value: JSON.parse(raw) };
+  } catch {
+    return json({ ok: false, error: "invalid JSON" }, 400);
+  }
+}
 
 export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
   const topicsWritable = (): boolean => {
@@ -316,30 +338,22 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
         }
       }
 
-      // Starts an agent run with full access, so it is stricter than the rest: the token only
-      // counts in the Authorization header (a link or a form cannot set it), and the body has to
-      // be JSON (which a cross-site page cannot send without a preflight nobody answers).
       if (url.pathname === "/api/topics/send" && req.method === "POST") {
-        if (!checkHeaderToken(req, opts.token)) return json({ ok: false, error: "unauthorized" }, 401);
-        const site = req.headers.get("sec-fetch-site");
-        if (site && site !== "same-origin" && site !== "none") return json({ ok: false, error: "cross-site request" }, 403);
-        if (!/^application\/json\s*(?:;|$)/i.test(req.headers.get("content-type") ?? "")) {
-          return json({ ok: false, error: "expected application/json" }, 415);
-        }
-        let body: unknown;
+        const body = await readPageRequest(req, opts.token);
+        if (body instanceof Response) return body;
         try {
-          const raw = await req.text();
-          if (Buffer.byteLength(raw) > MAX_SEND_BODY_BYTES) return json({ ok: false, error: "message is too long. Send the text as a file in Telegram instead." }, 413);
-          body = JSON.parse(raw);
-        } catch {
-          return json({ ok: false, error: "invalid JSON" }, 400);
-        }
-        try {
-          const result = await sendToTopic(body, { enabled: topicsWritable(), findTarget: findSendTarget, deliver: opts.onTopicMessage });
+          const result = await sendToTopic(body.value, { enabled: topicsWritable(), findTarget: findSendTarget, deliver: opts.onTopicMessage });
           return json(result.body, result.status);
         } catch {
           return json({ ok: false, error: "sending failed" }, 500);
         }
+      }
+
+      if ((url.pathname === "/api/topics/stop" || url.pathname === "/api/topics/cancel") && req.method === "POST") {
+        const body = await readPageRequest(req, opts.token);
+        if (body instanceof Response) return body;
+        const result = url.pathname === "/api/topics/stop" ? stopTopic(body.value) : cancelInTopic(body.value);
+        return json(result.body, result.status);
       }
 
       if (url.pathname === "/api/inject" && req.method === "POST") {
@@ -445,7 +459,8 @@ export function startWebUi(opts: StartWebUiOptions): WebServerHandle {
                   enrichedMessage,
                   (chunk) => send({ type: "chunk", text: chunk }),
                   () => send({ type: "unblock" }),
-                  (ev) => send({ type: ev.type === "spawn" ? "agent_spawn" : "agent_done", id: ev.id, description: ev.description, result: ev.result })
+                  (ev) => send({ type: ev.type === "spawn" ? "agent_spawn" : "agent_done", id: ev.id, description: ev.description, result: ev.result }),
+                  { text: message, attachments: attachments.map((a) => `${a.type.startsWith("image/") ? "image" : "file"}: ${a.name}`) }
                 );
                 send({ type: "done" });
               } catch (err) {

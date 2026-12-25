@@ -79,6 +79,7 @@ globalThis.fetch = ((input: any, init?: any) => {
 const { loadSettings, reloadSettings, getSettings } = await import("../../src/config");
 await loadSettings();
 const { startPolling, deliverWebMessage } = await import("../../src/commands/telegram");
+const { streamUserMessage } = await import("../../src/runner");
 const { startWebUi } = await import("../../src/ui/server");
 if (process.env.TEST_POLLING === "1") startPolling();
 const startedAt = Date.now();
@@ -88,6 +89,7 @@ startWebUi({
   token: TOKEN,
   getSnapshot: () => ({ pid: process.pid, startedAt, heartbeatNextAt: 0, settings: getSettings(), jobs: [] }) as any,
   onTopicMessage: deliverWebMessage,
+  onChat: (message, onChunk, onUnblock, onAgentEvent, typed) => streamUserMessage("chat", message, onChunk, onUnblock, onAgentEvent, typed),
 });
 if (!existsSync(join(process.cwd(), ".claude", "claudeclaw"))) throw new Error("scratch project is missing");
 console.log("ready " + telegram.port);

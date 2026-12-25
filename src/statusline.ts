@@ -9,7 +9,7 @@ export interface StateData {
     name: string;
     nextAt: number;
     /** Outcome of the most recent run. Absent until the job runs at least once. */
-    lastResult?: "ok" | "error" | "skipped";
+    lastResult?: "ok" | "error" | "skipped" | "stopped";
     /** Unix timestamp (ms) of the most recent completion. Absent until first run. */
     lastRanAt?: number;
     /** Number of consecutive failures since last success. Present only while retrying. */

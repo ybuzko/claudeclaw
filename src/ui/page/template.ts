@@ -255,6 +255,10 @@ ${pageStyles}
           <div class="live-status" id="chat-topic-status" role="status"></div>
         </div>
         <div class="tc-new-anchor"><button class="live-new-activity tc-new" id="chat-topic-new" type="button" hidden>↓ New messages</button></div>
+        <div class="tc-turnbar" id="chat-topic-turnbar" hidden>
+          <div class="tc-turn-text" id="chat-topic-turn-text" role="status"></div>
+          <button class="tc-stop" id="chat-topic-stop" type="button" hidden>Stop</button>
+        </div>
         <form class="tc-composer" id="chat-topic-form" hidden>
           <div class="tc-composer-error" id="chat-topic-form-error" role="alert" hidden></div>
           <div class="chat-form">
