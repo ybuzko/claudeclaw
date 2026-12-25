@@ -21,6 +21,7 @@ import { isWizardTrigger, hasActiveWizard, handleWizardInput } from "./plugin-wi
 import { extractTopicNameEvents, isForumServiceMessage, learnTopicNameEvents } from "../topicNames";
 import { cutText, escapeRichText, htmlToPlain, quoteText, richMessageText, splitTelegramHtml, tidyAroundDirectives, toRichChunks, type RichChunk } from "../telegramMarkdown";
 import type { SendHooks, SendTarget } from "../ui/services/topicSend";
+import { openTicket, type Ticket } from "../turnQueue";
 
 // --- Markdown → Telegram HTML conversion (ported from nanobot) ---
 
@@ -101,7 +102,9 @@ interface TelegramMessage {
   /** Set by the album coalescer: the album's other items, merged into this one. */
   albumMessages?: TelegramMessage[];
   /** Set by deliverWebMessage: written on the web page, not received from Telegram. */
-  web?: { id: string; hooks: SendHooks };
+  web?: { id: string; hooks: SendHooks; copies: { id: number; text: string }[] };
+  /** The turn this message is waiting for, when it was accepted before the handler ran. */
+  ticket?: Ticket;
   from?: TelegramUser;
   reply_to_message?: {
     message_id?: number;
@@ -860,7 +863,7 @@ export function makeStreamCallback(
   chatId: number,
   threadId: number | undefined,
   options: { intervalMs?: number; verbose?: boolean } = {}
-): { onChunk: (text: string) => void; onToolEvent: (line: string) => void; waitForStreamMsg: () => Promise<number | null> } {
+): { onChunk: (text: string) => void; onToolEvent: (line: string) => void; waitForStreamMsg: () => Promise<number | null>; streamedText: () => string } {
   // Groups share a ~20 actions/min budget across sends, edits and typing; a 500ms edit
   // cadence blows through it and starves the typing indicator. DMs allow ~1/s.
   const { intervalMs = chatId < 0 ? 3000 : 1000, verbose = false } = options;
@@ -980,7 +983,7 @@ export function makeStreamCallback(
     return streamMsgId;
   };
 
-  return { onChunk, onToolEvent, waitForStreamMsg };
+  return { onChunk, onToolEvent, waitForStreamMsg, streamedText: () => textAcc };
 }
 
 function extractReactionDirective(text: string): { cleanedText: string; reactionEmoji: string | null } {
@@ -1057,6 +1060,37 @@ async function sendReaction(token: string, chatId: number, messageId: number, em
     chat_id: chatId,
     message_id: messageId,
     reaction: [{ type: "emoji", emoji }],
+  });
+}
+
+const STOPPED_NOTICE = "Stopped.";
+const CANCELLED_NOTICE = "Cancelled, not processed.";
+
+/** What a stopped turn leaves in the chat: the text streamed so far, without its directives, and "Stopped". */
+function stoppedText(streamed: string): string {
+  let text = extractReactionDirective(streamed).cleanedText;
+  text = extractVoiceDirectives(text).cleanedText;
+  text = extractSendFileDirectives(text).cleanedText;
+  text = extractSendVideoDirectives(text).cleanedText;
+  text = extractButtonsDirective(text).cleanedText.trim();
+  if (!text) return STOPPED_NOTICE;
+  // Cut off inside a code block: "Stopped" must not become part of the code.
+  if ((text.match(/^\s*```/gm) ?? []).length % 2 === 1) text += "\n```";
+  return `${text}\n\nStopped`;
+}
+
+async function clearReaction(token: string, chatId: number, messageId: number): Promise<void> {
+  await callWhenAllowed(token, "setMessageReaction", { chat_id: chatId, message_id: messageId, reaction: [] });
+}
+
+/** Tells a message's writer that it was cancelled. */
+async function replyCancelled(token: string, chatId: number, messageId: number, silent: boolean, threadId?: number): Promise<void> {
+  await callWhenAllowed(token, "sendMessage", {
+    chat_id: chatId,
+    text: CANCELLED_NOTICE,
+    reply_parameters: { message_id: messageId },
+    ...(silent ? { disable_notification: true } : {}),
+    ...(threadId ? { message_thread_id: threadId } : {}),
   });
 }
 
@@ -1418,6 +1452,10 @@ function senderLine(from: TelegramUser | undefined): string {
 // userId -> profile, for the name in prompts and in the marker. Learned from incoming messages, else asked once.
 const knownUsers = new Map<number, TelegramUser>();
 
+function displayName(user: TelegramUser | undefined): string | undefined {
+  return user && (user.username ?? user.first_name);
+}
+
 async function lookUpUser(token: string, chatId: number, userId: number): Promise<TelegramUser> {
   const known = knownUsers.get(userId);
   if (known) return known;
@@ -1433,8 +1471,8 @@ async function lookUpUser(token: string, chatId: number, userId: number): Promis
   return { id: userId, first_name: String(userId) };
 }
 
-/** Posts the owner's message in the topic, marked as theirs. Returns the ids of the posted parts. */
-async function mirrorWebMessage(token: string, target: SendTarget, author: string, text: string): Promise<number[]> {
+/** Posts the owner's message in the topic, marked as theirs. Returns the posted parts. */
+async function mirrorWebMessage(token: string, target: SendTarget, author: string, text: string): Promise<{ id: number; text: string }[]> {
   const room = TELEGRAM_MAX_LEN - 120; // for the marker line
   const parts: string[] = [];
   for (let rest = text; rest; ) {
@@ -1445,18 +1483,19 @@ async function mirrorWebMessage(token: string, target: SendTarget, author: strin
     parts.push(rest.slice(0, cut));
     rest = rest.slice(cut).replace(/^\n/, "");
   }
-  const ids: number[] = [];
+  const copies: { id: number; text: string }[] = [];
   for (const [i, part] of parts.entries()) {
     const count = parts.length > 1 ? ` (${i + 1}/${parts.length})` : "";
     // Plain text: whatever was typed shows up as typed.
+    const copy = `${WEB_MARKER} ${author} · from the web${count}\n${part}`;
     const res = await callApi<{ ok: boolean; result: { message_id: number } }>(token, "sendMessage", {
       chat_id: target.chatId,
-      text: `${WEB_MARKER} ${author} · from the web${count}\n${part}`,
+      text: copy,
       ...(target.threadId ? { message_thread_id: target.threadId } : {}),
     });
-    ids.push(res.result.message_id);
+    copies.push({ id: res.result.message_id, text: copy });
   }
-  return ids;
+  return copies;
 }
 
 // sessionKey -> web messages being posted to Telegram; they claim the topic before the handler can.
@@ -1485,33 +1524,42 @@ export async function deliverWebMessage(target: SendTarget, text: string, id: st
   const command = extractTelegramCommand(text);
   const wizard = (command && isWizardTrigger(command)) || hasActiveWizard({ iface: "telegram", scopeId: String(chatId) });
   const forAgent = !wizard && !(command && CONTROL_COMMANDS.has(command));
+  let ticket: Ticket | undefined;
   if (forAgent) {
     // Same rule as in handleMessage, applied before anything is posted: a refused message leaves no trace.
     const busy = isTopicBusy(target.key) || (webClaims.get(target.key) ?? 0) > 0;
     if (busy && !queueEnabledTopics.has(modelKey(chatId, threadId))) return hooks.onState("busy", BUSY_NOTICE);
     webClaims.set(target.key, (webClaims.get(target.key) ?? 0) + 1);
+    ticket = openTicket(
+      { threadId: target.key },
+      { person: true, source: "web", mine: true, sender: displayName(knownUsers.get(userId)), text, webId: id },
+    );
+    void ticket.whenCancelled.then(() => hooks.onState("cancelled"));
   }
 
   let message: TelegramMessage;
   const posting = (webPosts.get(target.key) ?? Promise.resolve()).then(async () => {
     const from = await lookUpUser(config.token, chatId, userId);
-    const ids = await mirrorWebMessage(config.token, target, from.username ?? from.first_name, text);
-    return { from, ids };
+    if (ticket) ticket.origin.sender = displayName(from);
+    const copies = await mirrorWebMessage(config.token, target, from.username ?? from.first_name, text);
+    return { from, copies };
   });
   const settled = posting.then(() => {}, () => {});
   webPosts.set(target.key, settled);
   try {
-    const { from, ids } = await posting;
+    const { from, copies } = await posting;
     message = {
-      message_id: ids[0],
-      mergedMessageIds: ids.slice(1),
+      message_id: copies[0].id,
+      mergedMessageIds: copies.slice(1).map((c) => c.id),
       from,
       chat: { id: chatId, type: isPrivate ? "private" : "supergroup" },
       ...(threadId ? { message_thread_id: threadId } : {}),
       text,
-      web: { id, hooks },
+      web: { id, hooks, copies },
+      ticket,
     };
   } catch (err) {
+    ticket?.close();
     console.error(`[Telegram] could not post a web message in ${target.key}: ${err instanceof Error ? err.message : err}`);
     return hooks.onState("failed", "Telegram did not accept the message, so it was not passed on.");
   } finally {
@@ -1524,6 +1572,75 @@ export async function deliverWebMessage(target: SendTarget, text: string, id: st
   if (!forAgent) hooks.onState("working");
   // Runs synchronously up to the handler's own claim, so the topic is never seen as free in between.
   await webTurn.run({ hooks }, () => handleMessage(message));
+}
+
+// --- Waiting messages ---
+
+/** What a person sees attached to a message, in the words of src/ui/services/chatClean.ts. */
+function describeAttachments(message: TelegramMessage): string[] {
+  const items = [message, ...(message.albumMessages ?? [])];
+  const images = items.filter(isImageItem).length;
+  const others = items.filter((m) => m !== message && !isImageItem(m)).length;
+  const out: string[] = [];
+  if (images) out.push(images === 1 ? "image" : `${images} images`);
+  if (message.voice || message.audio || isAudioDocument(message.document)) out.push("voice message");
+  if (isDocumentAttachment(message.document)) out.push(message.document!.file_name ? `document: ${message.document!.file_name}` : "document");
+  const media = pickMediaAttachment(message);
+  if (media) out.push(media.kind === "sticker" ? "sticker" : "video");
+  if (others) out.push(`${others} other album item(s)`);
+  return out;
+}
+
+/** A ticket for a message that is meant for the agent; undefined for commands, strangers and the like. */
+function ticketFor(message: TelegramMessage): Ticket | undefined {
+  const config = getSettings().telegram;
+  const { chat, from } = message;
+  const isPrivate = chat.type === "private";
+  if (!isPrivate && !(chat.type === "group" || chat.type === "supergroup")) return undefined;
+  if (!isPrivate && !groupTriggerReason(message)) return undefined;
+  const role = telegramRole(from?.id, chat, config);
+  if (!role) return undefined;
+  const { text } = getMessageTextAndEntities(message);
+  const attachments = describeAttachments(message);
+  if (!text.trim() && attachments.length === 0) return undefined;
+  const command = text ? extractTelegramCommand(text) : null;
+  if (role === "owner") {
+    if (command && (CONTROL_COMMANDS.has(command) || isWizardTrigger(command))) return undefined;
+    if (hasActiveWizard({ iface: "telegram", scopeId: String(chat.id) })) return undefined;
+  }
+  return openTicket(
+    { threadId: getTelegramSessionKey(chat.id, message.message_thread_id, from?.id, isPrivate, config.dmIsolation) },
+    { person: true, source: "telegram", mine: isPageOwner(from?.id), sender: displayName(from), text: message.text ?? message.caption ?? text, typed: Boolean(message.text ?? message.caption), attachments },
+  );
+}
+
+/** The web page writes as the first allowed user (see deliverWebMessage); only their words go back to it. */
+function isPageOwner(userId: number | undefined): boolean {
+  return userId !== undefined && userId === getSettings().telegram.allowedUserIds[0];
+}
+
+/** Shows in Telegram that a waiting message was cancelled. `acks`: the 👀 reactions already on their way. */
+async function announceCancelled(message: TelegramMessage, acks: Promise<unknown>[]): Promise<void> {
+  const { token } = getSettings().telegram;
+  const chatId = message.chat.id;
+  const attempt = async (what: string, call: Promise<void>): Promise<void> => {
+    await call.catch((err) => console.error(`[Telegram] ${what} failed in chat ${chatId}: ${err instanceof Error ? err.message : err}`));
+  };
+  await Promise.all(acks);
+  if (acks.length > 0) {
+    for (const id of [message.message_id, ...(message.mergedMessageIds ?? [])]) {
+      await attempt("removing the ack reaction", clearReaction(token, chatId, id));
+    }
+  }
+  if (message.web) {
+    for (const copy of message.web.copies) {
+      await attempt("marking a cancelled web message", callWhenAllowed(token, "editMessageText", {
+        chat_id: chatId, message_id: copy.id, text: `${copy.text}\n\n${CANCELLED_NOTICE}`,
+      }));
+    }
+    return;
+  }
+  await attempt("reporting a cancelled message", replyCancelled(token, chatId, message.message_id, isPageOwner(message.from?.id), message.message_thread_id));
 }
 
 // --- Message handler ---
@@ -1543,7 +1660,7 @@ const topicClaims = new Map<string, number>();
 // are dispatched immediately, so normal chat pays no latency.
 const SPLIT_MIN_LEN = 3000;
 const SPLIT_WAIT_MS = 2000;
-interface PendingSplit { first: TelegramMessage; parts: string[]; ids: number[]; timer: ReturnType<typeof setTimeout> }
+interface PendingSplit { first: TelegramMessage; parts: string[]; ids: number[]; ticket?: Ticket; timer: ReturnType<typeof setTimeout> }
 const pendingSplits = new Map<string, PendingSplit>();
 
 function splitKey(m: TelegramMessage): string {
@@ -1569,7 +1686,7 @@ function flushSplit(key: string): void {
   if (p.ids.length > 0) {
     console.log(`[Telegram] merged ${p.ids.length + 1} split parts (${p.parts.join("").length} chars)`);
   }
-  runHandler({ ...p.first, text: p.parts.join("\n"), mergedMessageIds: p.ids });
+  runHandler({ ...p.first, text: p.parts.join("\n"), mergedMessageIds: p.ids, ticket: p.ticket });
 }
 
 // --- Album coalescing ---
@@ -1578,18 +1695,22 @@ function flushSplit(key: string): void {
 // a single turn with every image. The caption-bearing item is the base message, so
 // its text and entities (mentions, commands) drive the turn.
 const ALBUM_WAIT_MS = 1500;
-const pendingAlbums = new Map<string, { items: TelegramMessage[]; timer: ReturnType<typeof setTimeout> }>();
+const pendingAlbums = new Map<string, { items: TelegramMessage[]; ticket?: Ticket; timer: ReturnType<typeof setTimeout> }>();
 
 function flushAlbum(key: string): void {
   const a = pendingAlbums.get(key);
   if (!a) return;
   pendingAlbums.delete(key);
   clearTimeout(a.timer);
-  const items = [...a.items].sort((x, y) => x.message_id - y.message_id);
+  console.log(`[Telegram] merged album of ${a.items.length} items`);
+  runHandler({ ...mergeAlbum(a.items), ticket: a.ticket });
+}
+
+function mergeAlbum(received: TelegramMessage[]): TelegramMessage {
+  const items = [...received].sort((x, y) => x.message_id - y.message_id);
   const base = items.find((i) => (i.caption ?? i.text ?? "").trim()) ?? items[0];
   const rest = items.filter((i) => i !== base);
-  console.log(`[Telegram] merged album of ${items.length} items`);
-  runHandler({ ...base, albumMessages: rest, mergedMessageIds: rest.map((i) => i.message_id) });
+  return { ...base, albumMessages: rest, mergedMessageIds: rest.map((i) => i.message_id) };
 }
 
 /**
@@ -1624,10 +1745,13 @@ function dispatchIncoming(m: TelegramMessage): void {
     const album = pendingAlbums.get(akey);
     if (album) {
       album.items.push(m);
+      const merged = mergeAlbum(album.items);
+      if (album.ticket) Object.assign(album.ticket.origin, { text: merged.caption ?? merged.text ?? "", attachments: describeAttachments(merged) });
+      else album.ticket = ticketFor(merged); // e.g. only the captioned item mentions the bot
       clearTimeout(album.timer);
       album.timer = setTimeout(() => flushAlbum(akey), ALBUM_WAIT_MS);
     } else {
-      pendingAlbums.set(akey, { items: [m], timer: setTimeout(() => flushAlbum(akey), ALBUM_WAIT_MS) });
+      pendingAlbums.set(akey, { items: [m], ticket: ticketFor(m), timer: setTimeout(() => flushAlbum(akey), ALBUM_WAIT_MS) });
     }
     return;
   }
@@ -1637,6 +1761,7 @@ function dispatchIncoming(m: TelegramMessage): void {
     if (isPlainText(m)) {
       pending.parts.push(m.text!);
       pending.ids.push(m.message_id);
+      if (pending.ticket) pending.ticket.origin.text = pending.parts.join("\n");
       clearTimeout(pending.timer);
       // Another near-limit part means more may follow; otherwise this was the tail.
       if (m.text!.length >= SPLIT_MIN_LEN) {
@@ -1650,7 +1775,7 @@ function dispatchIncoming(m: TelegramMessage): void {
   }
   if (isPlainText(m) && m.text!.length >= SPLIT_MIN_LEN) {
     pendingSplits.set(key, {
-      first: m, parts: [m.text!], ids: [],
+      first: m, parts: [m.text!], ids: [], ticket: ticketFor(m),
       timer: setTimeout(() => flushSplit(key), SPLIT_WAIT_MS),
     });
     return;
@@ -1659,6 +1784,17 @@ function dispatchIncoming(m: TelegramMessage): void {
 }
 
 async function handleMessage(message: TelegramMessage): Promise<void> {
+  const ticket = message.ticket ?? (message.web ? undefined : ticketFor(message));
+  try {
+    await processMessage(message, ticket);
+  } finally {
+    ticket?.close();
+  }
+}
+
+const isImageItem = (m: TelegramMessage) => Boolean((m.photo && m.photo.length > 0) || isImageDocument(m.document));
+
+async function processMessage(message: TelegramMessage, ticket: Ticket | undefined): Promise<void> {
   const config = getSettings().telegram;
   const userId = message.from?.id;
   const chatId = message.chat.id;
@@ -1667,7 +1803,6 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   const chatType = message.chat.type;
   const isPrivate = chatType === "private";
   const isGroup = chatType === "group" || chatType === "supergroup";
-  const isImageItem = (m: TelegramMessage) => Boolean((m.photo && m.photo.length > 0) || isImageDocument(m.document));
   const albumItems = [message, ...(message.albumMessages ?? [])].sort((x, y) => x.message_id - y.message_id);
   const imageItems = albumItems.filter(isImageItem);
   // Album items that are neither images nor the base message (e.g. videos) aren't fetched.
@@ -2039,7 +2174,8 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
       const lookupResp = await fetch(`http://127.0.0.1:9999/pending/by-bot-msg/${replyToMsgId}`);
       if (lookupResp.ok) {
         const item = await lookupResp.json() as { id?: string } | null;
-        if (item?.id) {
+        if (item?.id && !ticket?.cancelled) {
+          ticket?.close();
           await fetch(`http://127.0.0.1:9999/confirm/${item.id}/custom`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2070,6 +2206,9 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
     return;
   }
 
+  // Cancelled while it was being merged, looked up or posted.
+  if (ticket?.cancelled) return announceCancelled(message, []);
+
   // If rate-limited, reply immediately without calling Claude
   if (isRateLimited()) {
     const resetAt = new Date(getRateLimitResetAt());
@@ -2092,14 +2231,17 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   // (and gets acked) before being rejected.
   const busyAtArrival = isTopicBusy(sessionKey);
   const rejectAsBusy = busyAtArrival && !queueEnabledTopics.has(modelKey(chatId, threadId));
-  if (!rejectAsBusy) {
+  const acks: Promise<unknown>[] = [];
+  if (rejectAsBusy) {
+    ticket?.close();
+  } else {
     topicClaims.set(sessionKey, (topicClaims.get(sessionKey) ?? 0) + 1);
     // Ack immediately, before downloads/transcription/Claude — every part that
     // actually reaches the model, including split parts merged into this one.
     for (const id of [message.message_id, ...(message.mergedMessageIds ?? [])]) {
-      void sendReaction(config.token, chatId, id, ACK_REACTION).catch((err) => {
+      acks.push(sendReaction(config.token, chatId, id, ACK_REACTION).catch((err) => {
         console.warn(`[Telegram] ack reaction failed for ${label}: ${err instanceof Error ? err.message : err}`);
-      });
+      }));
     }
   }
 
@@ -2127,179 +2269,207 @@ async function handleMessage(message: TelegramMessage): Promise<void> {
   const typingInterval = setInterval(() => sendTyping(config.token, chatId, threadId), 4000);
 
   try {
-    await sendTyping(config.token, chatId, threadId);
-    const imagePaths: string[] = [];
-    let voicePath: string | null = null;
-    let voiceTranscript: string | null = null;
-    if (hasImage) {
-      try {
-        const results = await Promise.allSettled(imageItems.map((m) => downloadImageFromMessage(config.token, m)));
-        for (const r of results) {
-          if (r.status === "fulfilled" && r.value) imagePaths.push(r.value);
-          else if (r.status === "rejected") console.error(`[Telegram] Failed to download image for ${label}: ${r.reason instanceof Error ? r.reason.message : r.reason}`);
+    /** Downloads and transcribes what is attached, and words the prompt. */
+    const buildPrompt = async (): Promise<string> => {
+      await sendTyping(config.token, chatId, threadId);
+      const imagePaths: string[] = [];
+      let voicePath: string | null = null;
+      let voiceTranscript: string | null = null;
+      if (hasImage) {
+        try {
+          const results = await Promise.allSettled(imageItems.map((m) => downloadImageFromMessage(config.token, m)));
+          for (const r of results) {
+            if (r.status === "fulfilled" && r.value) imagePaths.push(r.value);
+            else if (r.status === "rejected") console.error(`[Telegram] Failed to download image for ${label}: ${r.reason instanceof Error ? r.reason.message : r.reason}`);
+          }
+        } catch (err) {
+          console.error(`[Telegram] Failed to download image for ${label}: ${err instanceof Error ? err.message : err}`);
         }
-      } catch (err) {
-        console.error(`[Telegram] Failed to download image for ${label}: ${err instanceof Error ? err.message : err}`);
       }
-    }
-    if (hasVoice) {
-      try {
-        voicePath = await downloadVoiceFromMessage(config.token, message);
-      } catch (err) {
-        console.error(`[Telegram] Failed to download voice for ${label}: ${err instanceof Error ? err.message : err}`);
-      }
+      if (hasVoice) {
+        try {
+          voicePath = await downloadVoiceFromMessage(config.token, message);
+        } catch (err) {
+          console.error(`[Telegram] Failed to download voice for ${label}: ${err instanceof Error ? err.message : err}`);
+        }
 
-      if (voicePath) {
-        debugLog(`Voice file saved: path=${voicePath}`);
-        const { delegateTool } = getSettings().stt;
-        if (!delegateTool) {
-          try {
-            voiceTranscript = await transcribeAudioToText(voicePath);
-          } catch (err) {
-            console.error(`[Telegram] Failed to transcribe voice for ${label}: ${err instanceof Error ? err.message : err}`);
+        if (voicePath) {
+          debugLog(`Voice file saved: path=${voicePath}`);
+          const { delegateTool } = getSettings().stt;
+          if (!delegateTool) {
+            try {
+              voiceTranscript = await transcribeAudioToText(voicePath);
+            } catch (err) {
+              console.error(`[Telegram] Failed to transcribe voice for ${label}: ${err instanceof Error ? err.message : err}`);
+            }
           }
         }
       }
-    }
 
-    // Skill routing: resolve slash commands to SKILL.md prompts
-    let skillContext: string | null = null;
-    if (isOwner && command && command !== "/start" && command !== "/reset" && command !== "/compact" && command !== "/status" && command !== "/context" && command !== "/kill" && command !== "/verbose" && command !== "/fork" && command !== "/mode") {
-      try {
-        skillContext = await resolveSkillPrompt(command);
-        if (skillContext) {
-          debugLog(`Skill resolved for ${command}: ${skillContext.length} chars`);
+      // Skill routing: resolve slash commands to SKILL.md prompts
+      let skillContext: string | null = null;
+      if (isOwner && command && command !== "/start" && command !== "/reset" && command !== "/compact" && command !== "/status" && command !== "/context" && command !== "/kill" && command !== "/verbose" && command !== "/fork" && command !== "/mode") {
+        try {
+          skillContext = await resolveSkillPrompt(command);
+          if (skillContext) {
+            debugLog(`Skill resolved for ${command}: ${skillContext.length} chars`);
+          }
+        } catch (err) {
+          debugLog(`Skill resolution failed for ${command}: ${err instanceof Error ? err.message : err}`);
         }
-      } catch (err) {
-        debugLog(`Skill resolution failed for ${command}: ${err instanceof Error ? err.message : err}`);
       }
-    }
 
-    let documentInfo: { localPath: string; originalName: string } | null = null;
-    if (hasDocument) {
-      try {
-        documentInfo = await downloadDocumentFromMessage(config.token, message);
-      } catch (err) {
-        console.error(
-          `[Telegram] Failed to download document for ${label}: ${err instanceof Error ? err.message : err}`
-        );
+      let documentInfo: { localPath: string; originalName: string } | null = null;
+      if (hasDocument) {
+        try {
+          documentInfo = await downloadDocumentFromMessage(config.token, message);
+        } catch (err) {
+          console.error(
+            `[Telegram] Failed to download document for ${label}: ${err instanceof Error ? err.message : err}`
+          );
+        }
       }
-    }
 
-    let mediaInfo: { localPath: string; originalName: string; kind: MediaKind } | null = null;
-    if (hasMedia) {
-      try {
-        mediaInfo = await downloadMediaFromMessage(config.token, message);
-      } catch (err) {
-        console.error(
-          `[Telegram] Failed to download media for ${label}: ${err instanceof Error ? err.message : err}`
-        );
+      let mediaInfo: { localPath: string; originalName: string; kind: MediaKind } | null = null;
+      if (hasMedia) {
+        try {
+          mediaInfo = await downloadMediaFromMessage(config.token, message);
+        } catch (err) {
+          console.error(
+            `[Telegram] Failed to download media for ${label}: ${err instanceof Error ? err.message : err}`
+          );
+        }
       }
-    }
 
-    const promptParts = [senderLine(message.from)];
-    if (threadId) promptParts.push(`[thread:${threadId}]`);
-    // Lets the page recognise its own message in the transcript; src/ui/services/chatClean.ts removes it.
-    if (web) promptParts.push(`[web:${web.id}]`);
-    // Include the message being replied to / quoted so Claude has the context.
-    // Telegram puts the full original in reply_to_message; quote holds the
-    // specific highlighted excerpt when the user quotes only part of a message.
-    const repliedText = message.reply_to_message?.text ?? message.reply_to_message?.caption
-      ?? richMessageText(message.reply_to_message?.rich_message);
-    const quotedExcerpt = quoteText(message.quote);
-    if (quotedExcerpt || repliedText) {
-      const fromBot = botId != null && message.reply_to_message?.from?.id === botId;
-      // The bot's copy of a web message is the owner's words, not the agent's.
-      const mirrored = fromBot ? WEB_MARKER_RE.exec(repliedText ?? "") : null;
-      const who = mirrored
-        ? `a message from ${promptName(mirrored[1])}`
-        : fromBot
-          ? "your own earlier message"
-          : `a message from ${promptName(message.reply_to_message?.from?.first_name ?? "") || "someone"}`;
-      const quoted = (quotedExcerpt ?? repliedText!).replace(WEB_MARKER_RE, "");
-      promptParts.push(`In reply to ${who}: ${wrapUntrusted("replied-message", quoted, 2000)}`);
-    }
-    if (skillContext) {
-      // Strip the slash command from the message text and pass remaining args
-      const args = text.trim().slice(command!.length).trim();
-      promptParts.push(`<command-name>${command}</command-name>`);
-      promptParts.push(skillContext);
-      if (args) promptParts.push(`User arguments: ${wrapUntrusted("skill-arguments", args, MAX_USER_TEXT_CHARS)}`);
-    } else if (text.trim()) {
-      promptParts.push(`Message: ${wrapUntrusted("user-message", text, MAX_USER_TEXT_CHARS)}`);
-    }
-    if (imagePaths.length === 1) {
-      promptParts.push(`Image path: ${imagePaths[0]}`);
-      promptParts.push("The user attached an image. Inspect this image file directly before answering.");
-    } else if (imagePaths.length > 1) {
-      promptParts.push(`Image paths (album of ${imageItems.length}, in send order):\n${imagePaths.map((p) => `- ${p}`).join("\n")}`);
-      promptParts.push("The user sent these images together as one album. Inspect every image file directly before answering.");
-      if (imagePaths.length < imageItems.length) {
-        promptParts.push(`${imageItems.length - imagePaths.length} of the album's images failed to download; mention that.`);
+      const promptParts = [senderLine(message.from)];
+      if (threadId) promptParts.push(`[thread:${threadId}]`);
+      // Lets the page recognise its own message in the transcript; src/ui/services/chatClean.ts removes it.
+      if (web) promptParts.push(`[web:${web.id}]`);
+      // Include the message being replied to / quoted so Claude has the context.
+      // Telegram puts the full original in reply_to_message; quote holds the
+      // specific highlighted excerpt when the user quotes only part of a message.
+      const repliedText = message.reply_to_message?.text ?? message.reply_to_message?.caption
+        ?? richMessageText(message.reply_to_message?.rich_message);
+      const quotedExcerpt = quoteText(message.quote);
+      if (quotedExcerpt || repliedText) {
+        const fromBot = botId != null && message.reply_to_message?.from?.id === botId;
+        // The bot's copy of a web message is the owner's words, not the agent's.
+        const mirrored = fromBot ? WEB_MARKER_RE.exec(repliedText ?? "") : null;
+        const who = mirrored
+          ? `a message from ${promptName(mirrored[1])}`
+          : fromBot
+            ? "your own earlier message"
+            : `a message from ${promptName(message.reply_to_message?.from?.first_name ?? "") || "someone"}`;
+        const quoted = (quotedExcerpt ?? repliedText!).replace(WEB_MARKER_RE, "");
+        promptParts.push(`In reply to ${who}: ${wrapUntrusted("replied-message", quoted, 2000)}`);
       }
-    }
-    if (skippedAlbumItems > 0) {
-      promptParts.push(`The album also contained ${skippedAlbumItems} non-image item(s) (e.g. video) that were not downloaded; tell the user to send those separately if they matter.`);
-    }
-    if (imagePaths.length === 0 && hasImage) {
-      promptParts.push("The user attached an image, but downloading it failed. Respond and ask them to resend.");
-    }
-    if (voiceTranscript) {
-      promptParts.push(`Voice transcript: ${wrapUntrusted("voice-transcript", voiceTranscript, MAX_USER_TEXT_CHARS)}`);
-    } else if (voicePath) {
-      const { delegateTool } = getSettings().stt;
-      if (delegateTool) {
-        promptParts.push(`Voice file path: ${voicePath}`);
-        promptParts.push(`The user sent a voice message. Transcribe it by calling \`${delegateTool}\` with the file path above, then respond to the transcribed text as their spoken message.`);
-      } else {
+      if (skillContext) {
+        // Strip the slash command from the message text and pass remaining args
+        const args = text.trim().slice(command!.length).trim();
+        promptParts.push(`<command-name>${command}</command-name>`);
+        promptParts.push(skillContext);
+        if (args) promptParts.push(`User arguments: ${wrapUntrusted("skill-arguments", args, MAX_USER_TEXT_CHARS)}`);
+      } else if (text.trim()) {
+        promptParts.push(`Message: ${wrapUntrusted("user-message", text, MAX_USER_TEXT_CHARS)}`);
+      }
+      if (imagePaths.length === 1) {
+        promptParts.push(`Image path: ${imagePaths[0]}`);
+        promptParts.push("The user attached an image. Inspect this image file directly before answering.");
+      } else if (imagePaths.length > 1) {
+        promptParts.push(`Image paths (album of ${imageItems.length}, in send order):\n${imagePaths.map((p) => `- ${p}`).join("\n")}`);
+        promptParts.push("The user sent these images together as one album. Inspect every image file directly before answering.");
+        if (imagePaths.length < imageItems.length) {
+          promptParts.push(`${imageItems.length - imagePaths.length} of the album's images failed to download; mention that.`);
+        }
+      }
+      if (skippedAlbumItems > 0) {
+        promptParts.push(`The album also contained ${skippedAlbumItems} non-image item(s) (e.g. video) that were not downloaded; tell the user to send those separately if they matter.`);
+      }
+      if (imagePaths.length === 0 && hasImage) {
+        promptParts.push("The user attached an image, but downloading it failed. Respond and ask them to resend.");
+      }
+      if (voiceTranscript) {
+        promptParts.push(`Voice transcript: ${wrapUntrusted("voice-transcript", voiceTranscript, MAX_USER_TEXT_CHARS)}`);
+      } else if (voicePath) {
+        const { delegateTool } = getSettings().stt;
+        if (delegateTool) {
+          promptParts.push(`Voice file path: ${voicePath}`);
+          promptParts.push(`The user sent a voice message. Transcribe it by calling \`${delegateTool}\` with the file path above, then respond to the transcribed text as their spoken message.`);
+        } else {
+          promptParts.push(
+            "The user attached voice audio, but it could not be transcribed. Respond and ask them to resend a clearer clip."
+          );
+        }
+      } else if (hasVoice) {
         promptParts.push(
-          "The user attached voice audio, but it could not be transcribed. Respond and ask them to resend a clearer clip."
+          "The user attached voice audio, but downloading it failed. Respond and ask them to resend."
         );
       }
-    } else if (hasVoice) {
-      promptParts.push(
-        "The user attached voice audio, but downloading it failed. Respond and ask them to resend."
-      );
-    }
-    if (documentInfo) {
-      promptParts.push(`Document path: ${documentInfo.localPath}`);
-      promptParts.push(`Original filename: ${wrapUntrusted("attachment-filename", documentInfo.originalName)}`);
-      promptParts.push(
-        "The user attached a document. Read and process this file directly."
-      );
-    } else if (hasDocument) {
-      promptParts.push(
-        "The user attached a document, but downloading it failed. Respond and ask them to resend."
-      );
-    }
-    if (mediaInfo) {
-      promptParts.push(`Media path: ${mediaInfo.localPath}`);
-      promptParts.push(`Original filename: ${wrapUntrusted("attachment-filename", mediaInfo.originalName)}`);
-      const mediaInstruction =
-        mediaInfo.kind === "sticker"
-          ? "The user sent a sticker (saved at the path above — may be .webp, .tgs, or .webm). Use available tools to inspect it if relevant."
-          : "The user sent a video. It's saved at the path above; use available tools (ffmpeg, frame extraction, etc.) to inspect, transcode, or pull frames as needed before responding.";
-      promptParts.push(mediaInstruction);
-    } else if (hasMedia) {
-      promptParts.push(
-        "The user attached video/sticker media, but downloading it failed (Telegram bots cannot fetch files over 20 MB). Respond and ask them to resend a smaller file or send it as a document."
-      );
-    }
-    const prefixedPrompt = promptParts.join("\n");
+      if (documentInfo) {
+        promptParts.push(`Document path: ${documentInfo.localPath}`);
+        promptParts.push(`Original filename: ${wrapUntrusted("attachment-filename", documentInfo.originalName)}`);
+        promptParts.push(
+          "The user attached a document. Read and process this file directly."
+        );
+      } else if (hasDocument) {
+        promptParts.push(
+          "The user attached a document, but downloading it failed. Respond and ask them to resend."
+        );
+      }
+      if (mediaInfo) {
+        promptParts.push(`Media path: ${mediaInfo.localPath}`);
+        promptParts.push(`Original filename: ${wrapUntrusted("attachment-filename", mediaInfo.originalName)}`);
+        const mediaInstruction =
+          mediaInfo.kind === "sticker"
+            ? "The user sent a sticker (saved at the path above — may be .webp, .tgs, or .webm). Use available tools to inspect it if relevant."
+            : "The user sent a video. It's saved at the path above; use available tools (ffmpeg, frame extraction, etc.) to inspect, transcode, or pull frames as needed before responding.";
+        promptParts.push(mediaInstruction);
+      } else if (hasMedia) {
+        promptParts.push(
+          "The user attached video/sticker media, but downloading it failed (Telegram bots cannot fetch files over 20 MB). Respond and ask them to resend a smaller file or send it as a document."
+        );
+      }
+      return promptParts.join("\n");
+    };
     // Per-topic: threads run in parallel (runner enqueues per threadId), so only a
     // run in THIS thread should block. A busy topic must not gate a different one.
     const busy = rejectAsBusy;
     const verbose = verboseChats.has(chatId);
     const modelOverride = chatModels.get(modelKey(chatId, threadId));
+    // A cancelled message lets go of the topic at once, whatever is still being downloaded for it.
+    const prefixedPrompt = await Promise.race([buildPrompt(), ...(ticket ? [ticket.whenCancelled.then(() => null)] : [])]);
     let result;
     let streamMsgId: number | null = null;
+    let streamed = "";
+    if (prefixedPrompt === null) {
+      void announceCancelled(message, acks);
+      return;
+    }
     if (busy && !queueEnabledTopics.has(modelKey(chatId, threadId))) {
       await sendMessage(config.token, chatId, BUSY_NOTICE, threadId);
       return;
     } else {
       const stream = makeStreamCallback(config.token, chatId, threadId, { verbose });
-      result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride, () => web?.hooks.onState("working"));
+      result = await runUserMessage("telegram", prefixedPrompt, sessionKey, undefined, stream.onChunk, stream.onToolEvent, modelOverride, () => web?.hooks.onState("working"), ticket);
+      if (result.cancelled) {
+        void announceCancelled(message, acks);
+        return;
+      }
       streamMsgId = await stream.waitForStreamMsg();
+      streamed = stream.streamedText();
+    }
+
+    if (result.stopped) {
+      web?.hooks.onState("stopped");
+      await postReply({ token: config.token, chatId, threadId, ...(streamMsgId ? { editMessageId: streamMsgId } : {}) }, stoppedText(streamed));
+      // Neither done nor failed: the 👀 goes and nothing takes its place.
+      await Promise.all(acks);
+      await Promise.all([message.message_id, ...(message.mergedMessageIds ?? [])].map((id) =>
+        clearReaction(config.token, chatId, id).catch((err) => {
+          console.error(`[Telegram] Failed to remove the ack reaction for ${label}: ${err instanceof Error ? err.message : err}`);
+        })
+      ));
+      return;
     }
 
     if (result.exitCode !== 0) {
@@ -2489,13 +2659,21 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       const prompt = `${senderLine(query.from)}\n[Button pressed: ${label}]`;
       // The owner's presses run in the global session, which is also their private chat. A chat
       // member's must not: they run in the session of the chat the button is in.
-      const result = role === "owner"
-        ? await runUserMessage("telegram", prompt)
-        : await runUserMessage(
-            "telegram", prompt, getTelegramSessionKey(chatId, threadId, callbackUserId, false, config.dmIsolation),
-            undefined, undefined, undefined, chatModels.get(modelKey(chatId, threadId)),
-          );
-      if (result.exitCode === 0 && result.stdout) {
+      const sessionKey = role === "owner" ? undefined : getTelegramSessionKey(chatId, threadId, callbackUserId, false, config.dmIsolation);
+      const mine = isPageOwner(callbackUserId);
+      const ticket = openTicket(
+        { threadId: sessionKey },
+        { person: true, source: "telegram", mine, sender: displayName(query.from), text: `Button: ${label}`, typed: false },
+      );
+      const result = await runUserMessage(
+        "telegram", prompt, sessionKey, undefined, undefined, undefined,
+        role === "owner" ? undefined : chatModels.get(modelKey(chatId, threadId)), undefined, ticket,
+      );
+      if (result.cancelled) {
+        if (query.message) await replyCancelled(config.token, chatId, query.message.message_id, mine, threadId);
+      } else if (result.stopped) {
+        await sendMessage(config.token, chatId, STOPPED_NOTICE, threadId);
+      } else if (result.exitCode === 0 && result.stdout) {
         const { cleanedText: afterReact, reactionEmoji } = extractReactionDirective(result.stdout);
         const { cleanedText: afterVoice, voicePaths } = extractVoiceDirectives(afterReact);
         const { cleanedText: afterFile, filePaths } = extractSendFileDirectives(afterVoice);

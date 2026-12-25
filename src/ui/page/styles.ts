@@ -2395,6 +2395,55 @@ body.chat-active .chat-web { flex: 1 1 0; min-width: 0; height: auto; min-height
 
 .tc-new-anchor { position: relative; flex-shrink: 0; height: 0; }
 .tc-new { position: absolute; bottom: 10px; white-space: nowrap; }
+/* The running turn and what became of the last Stop or cancel, always in view above the message box. */
+.tc-turnbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 6px 12px;
+  border-top: 1px solid #ffffff12;
+  background: #080f1c66;
+}
+.tc-turnbar[hidden] { display: none; }
+.tc-turn-text { flex: 1; min-width: 0; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+.tc-turn-bad { color: var(--bad); }
+.tc-stop {
+  flex-shrink: 0;
+  min-width: 96px;
+  min-height: 44px;
+  padding: 0 20px;
+  border: 1px solid #ff7f7f88;
+  border-radius: 999px;
+  background: #ff7f7f1f;
+  color: #ffd6d6;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tc-stop:hover:not(:disabled) { background: #ff7f7f33; }
+.tc-stop:disabled { opacity: 0.6; cursor: default; }
+.tc-msg-injected > .tc-out-state { justify-content: flex-start; }
+.tc-out-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid #ffffff33;
+  border-radius: 999px;
+  background: transparent;
+  color: #cfe0f5;
+  font: inherit;
+  font-size: 16px;
+  cursor: pointer;
+}
+.tc-out-cancel:hover:not(:disabled) { background: #ff7f7f26; border-color: #ff7f7f88; }
+.tc-out-cancel:disabled { opacity: 0.5; cursor: default; }
+.tc-stop:focus-visible,
+.tc-out-cancel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .tc-composer { flex-shrink: 0; padding: 10px 12px; border-top: 1px solid #ffffff12; background: #080f1c66; }
 .tc-composer .chat-form { flex-wrap: nowrap; }
 .tc-composer-error { margin: 0 4px 8px; color: var(--bad); font-size: 13px; }

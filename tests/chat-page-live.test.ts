@@ -34,6 +34,9 @@ function server() {
     events: [] as any[],
     runs: [] as any[],
     sends: [] as any[],
+    waiting: [] as any[],
+    onControl: (_path: string, _body: any): any => ({ status: 200, body: { ok: true, result: "gone", texts: [] } }),
+    controls: [] as { path: string; body: any }[],
     older: null as string | null,
     olderPage: [] as any[],
     detail: [] as any[],
@@ -51,9 +54,15 @@ function server() {
       s.posted.push(body);
       return s.onSend(body);
     }
+    if (url.pathname === "/api/topics/stop" || url.pathname === "/api/topics/cancel") {
+      const path = url.pathname.split("/").pop()!;
+      const body = JSON.parse(call.init.body);
+      s.controls.push({ path, body });
+      return s.onControl(path, body);
+    }
     if (url.pathname === "/api/topics/activity") return { body: { ok: true, session: s.session, events: s.detail, cut: false } };
     if (url.pathname === "/api/topics/messages") {
-      const base = { ok: true, now: s.now, key: url.searchParams.get("key"), title: "T", subtitle: "s", kind: "telegram-topic", session: s.session, runs: s.runs, longjobs: { running: [], finished: [] }, busy: s.runs.length > 0, canSend: s.canSend, sends: s.sends, cursor: s.session ? { m: 1 } : null };
+      const base = { ok: true, now: s.now, key: url.searchParams.get("key"), title: "T", subtitle: "s", kind: "telegram-topic", session: s.session, runs: s.runs, longjobs: { running: [], finished: [] }, busy: s.runs.length > 0, canSend: s.canSend, sends: s.sends, waiting: s.waiting, cursor: s.session ? { m: 1 } : null };
       if (url.searchParams.get("before")) return { body: { ...base, messages: s.olderPage, older: null } };
       if (url.searchParams.get("after") && !s.reset) {
         const events = s.events;
@@ -458,5 +467,146 @@ describe("message box", () => {
     enter(h);
     expect(s.posted.length).toBe(1);
     expect(JSON.stringify(s.posted)).toContain(text);
+  });
+});
+
+describe("Stop and cancel", () => {
+  const REF = RUN[0].ref;
+  const LIVE = [{ ...RUN[0], canStop: true }];
+  const wait = (id: string, text: string, over: Record<string, unknown> = {}) => ({ id, automatic: false, sender: "olive", text, attachments: [], at: NOW, ...over });
+  const cross = (h: H, i: number) => outbox(h)[i].querySelector(".tc-out-cancel");
+  const says = (h: H) => h.$("chat-topic-turn-text").textContent;
+  const stopButton = (h: H) => h.$("chat-topic-stop") as any;
+  const input = (h: H) => h.$("chat-topic-input");
+
+  test("no button without a turn that can be stopped; waiting messages are listed in order, automatic ones without ✕", async () => {
+    const s = server();
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    expect(h.$("chat-topic-turnbar").hidden).toBe(true);
+    s.runs = RUN; // e.g. a compaction
+    await h.runTimers();
+    expect(stopButton(h).hidden).toBe(true);
+    s.runs = LIVE;
+    s.waiting = [
+      wait("w1", "mine"), wait("w2", "longjob wake: x", { automatic: true, label: "Longjob wake", sender: undefined }),
+      wait("w3", "", { sender: "gus", attachments: ["2 images"] }),
+    ];
+    await h.runTimers();
+    expect([h.$("chat-topic-turnbar").hidden, stopButton(h).hidden, stopButton(h).disabled, says(h)]).toEqual([false, false, false, "Working…"]);
+    expect(outbox(h).map((r) => r.querySelector(".tc-out-text")!.textContent)).toEqual(["queued", "queued, automatic", "queued"]);
+    expect(outbox(h).map((_, i) => cross(h, i) !== null)).toEqual([true, false, true]);
+    expect(outbox(h)[1].textContent).toContain("Longjob wake");
+    expect(outbox(h)[2].textContent).toContain("gus");
+    expect(outbox(h)[2].textContent).toContain("2 images");
+  });
+
+  test("Stop: one request for that run, texts above the draft, 'Stopped.' once the run is gone", async () => {
+    const s = server();
+    s.runs = LIVE;
+    s.waiting = [wait("w1", "one"), wait("w2", "wake", { automatic: true, label: "Longjob wake" }), wait("w3", "two")];
+    s.onControl = () => ({ status: 200, body: { ok: true, result: "stopping", cancelled: 2, texts: ["one", "two\nlines"] } });
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    type(h, "my draft\n");
+    stopButton(h).click();
+    stopButton(h).click();
+    expect([says(h), stopButton(h).disabled]).toEqual(["Stopping…", true]);
+    await h.flush();
+    expect(s.controls.map((c) => [c.path, c.body.key, c.body.run])).toEqual([["stop", A, REF]]);
+    expect(input(h).value).toBe("one\n\ntwo\nlines\n\nmy draft\n");
+    expect(JSON.parse(h.local.get("claudeclaw.chat.drafts")!)[A]).toBe(input(h).value);
+    expect(outbox(h).length).toBe(1); // the automatic one
+    await h.runTimers(); // still ending; an answer from before the Stop does not bring messages back
+    expect(outbox(h).length).toBe(1);
+    expect([says(h), stopButton(h).disabled]).toEqual(["Stopping…", true]);
+    s.runs = [];
+    s.waiting = [];
+    s.events = [{ id: "main:st", kind: "message", ts: NOW, message: { id: "st", role: "system", text: "Stopped", ts: NOW } }];
+    await h.runTimers();
+    expect([says(h), stopButton(h).hidden]).toEqual(["Stopped. 2 waiting messages cancelled.", true]);
+    expect(h.$("chat-topic-messages").textContent).toContain("Stopped");
+    expect(input(h).value).toBe("one\n\ntwo\nlines\n\nmy draft\n");
+  });
+
+  test("Stop for a turn that has just ended says that nothing happened", async () => {
+    const s = server();
+    s.runs = LIVE;
+    s.waiting = [wait("w1", "one")];
+    s.onControl = () => ({ status: 200, body: { ok: true, result: "ended", cancelled: 0, texts: [] } });
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    stopButton(h).click();
+    await h.flush();
+    expect(says(h)).toBe("That turn had already ended. Nothing was stopped or cancelled.");
+    expect(outbox(h).length).toBe(1);
+    expect(input(h).value).toBe("");
+  });
+
+  test("a lost answer is asked for again with the same id, and the texts arrive once, also with another chat open", async () => {
+    const s = server();
+    s.runs = LIVE;
+    s.onControl = () => ({ networkError: true });
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    type(h, "draft A");
+    stopButton(h).click();
+    await h.flush();
+    expect(says(h)).toBe("No answer from the server. Trying again…");
+    await h.go(at(B));
+    type(h, "draft B");
+    s.onControl = () => ({ status: 200, body: { ok: true, result: "stopping", cancelled: 1, texts: ["mine"] } });
+    await h.runTimers();
+    expect(s.controls.length).toBe(2);
+    expect(s.controls[1].body.id).toBe(s.controls[0].body.id);
+    expect(input(h).value).toBe("draft B");
+    await h.go(at(A));
+    expect(input(h).value).toBe("mine\n\ndraft A");
+  });
+
+  test("✕ cancels one message; one from this page also leaves the outbox and does not come back", async () => {
+    const s = server();
+    s.runs = LIVE;
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    type(h, "typed here");
+    enter(h);
+    await h.flush();
+    const id = s.posted[0].id;
+    s.sends = [{ id, state: "queued", text: "typed here", createdAt: NOW, notices: [] }];
+    s.waiting = [wait("w0", "from the phone"), wait("w1", "typed here", { webId: id })];
+    await h.runTimers();
+    expect(outbox(h).length).toBe(2); // in its place in the queue, once
+    s.onControl = () => ({ status: 200, body: { ok: true, result: "cancelled", texts: ["typed here"] } });
+    cross(h, 1)!.click();
+    expect(outbox(h)[1].textContent).toContain("cancelling…");
+    await h.flush();
+    expect(s.controls[0]).toMatchObject({ path: "cancel", body: { key: A, entry: "w1" } });
+    expect(input(h).value).toBe("typed here");
+    s.sends = [{ id, state: "cancelled", text: "typed here", createdAt: NOW, notices: [] }];
+    s.waiting = [wait("w0", "from the phone")];
+    await h.runTimers();
+    expect(outbox(h).map((r) => r.querySelector(".tc-text")!.textContent)).toEqual(["from the phone"]);
+    expect(bubbles(h)).toEqual(["hi"]);
+    expect(h.local.get("claudeclaw.chat.outbox")).toBe('{"items":[]}');
+  });
+
+  test("✕ on a message that has just started says so and offers Stop for that run", async () => {
+    const s = server();
+    s.waiting = [wait("w1", "one")];
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    s.onControl = () => ({ status: 200, body: { ok: true, result: "started", texts: [], run: REF } });
+    s.runs = LIVE;
+    s.waiting = [];
+    cross(h, 0)!.click();
+    await h.flush();
+    expect(says(h)).toBe("Too late to cancel: this message has just started. You can stop it.");
+    expect([stopButton(h).hidden, stopButton(h).disabled]).toEqual([false, false]);
+    stopButton(h).click();
+    await h.flush();
+    expect(s.controls[1]).toMatchObject({ path: "stop", body: { run: REF } });
+  });
+
+  test("a turn stopped before its message reached the transcript is shown as stopped", async () => {
+    const s = server();
+    const h = await loadPage(html, s.route, at(A), WIDE);
+    s.sends = [{ id: "33333333-3333-4333-8333-333333333333", state: "stopped", text: "early", createdAt: NOW, notices: [] }];
+    for (let i = 0; i < 4; i++) await h.runTimers();
+    expect(bubbles(h)).toEqual(["hi", "early", "Stopped."]);
   });
 });

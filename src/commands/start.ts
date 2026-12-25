@@ -562,13 +562,13 @@ export async function start(args: string[] = []) {
             updateState();
             console.log(`[${ts()}] Jobs reloaded from Web UI`);
           },
-          onChat: async (message, onChunk, onUnblock, onAgentEvent) => {
+          onChat: async (message, onChunk, onUnblock, onAgentEvent, typed) => {
             const wizardCtx = { iface: "web" as const, scopeId: "default" };
             if (isWizardTrigger(message) || hasActiveWizard(wizardCtx)) {
               onChunk(await handleWizardInput(wizardCtx, message));
               return;
             }
-            await streamUserMessage("chat", message, onChunk, onUnblock, onAgentEvent);
+            await streamUserMessage("chat", message, onChunk, onUnblock, onAgentEvent, typed);
           },
           onTopicMessage: async (target, text, id, hooks) => {
             // Loaded only when used: a host without Telegram never gets here.
@@ -629,9 +629,11 @@ export async function start(args: string[] = []) {
     }
   }
 
-  function forwardToTelegram(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
+  function forwardToTelegram(label: string, result: { exitCode: number; stdout: string; stderr: string; stopped?: boolean }) {
     if (!telegramSend || currentSettings.telegram.allowedUserIds.length === 0) return;
-    const text = result.exitCode === 0
+    const text = result.stopped
+      ? `${label ? `[${label}] ` : ""}Stopped.`
+      : result.exitCode === 0
       ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
       : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown"}`;
     for (const userId of currentSettings.telegram.allowedUserIds) {
@@ -641,9 +643,11 @@ export async function start(args: string[] = []) {
     }
   }
 
-  function forwardToDiscord(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
+  function forwardToDiscord(label: string, result: { exitCode: number; stdout: string; stderr: string; stopped?: boolean }) {
     if (!discordSendToUser || currentSettings.discord.allowedUserIds.length === 0) return;
-    const text = result.exitCode === 0
+    const text = result.stopped
+      ? `${label ? `[${label}] ` : ""}Stopped.`
+      : result.exitCode === 0
       ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
       : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown"}`;
     for (const userId of currentSettings.discord.allowedUserIds) {
@@ -653,9 +657,11 @@ export async function start(args: string[] = []) {
     }
   }
 
-  function forwardToSlack(label: string, result: { exitCode: number; stdout: string; stderr: string }) {
+  function forwardToSlack(label: string, result: { exitCode: number; stdout: string; stderr: string; stopped?: boolean }) {
     if (!slackSendToUser || currentSettings.slack.allowedUserIds.length === 0) return;
-    const text = result.exitCode === 0
+    const text = result.stopped
+      ? `${label ? `[${label}] ` : ""}Stopped.`
+      : result.exitCode === 0
       ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
       : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${extractErrorDetail(result) || "Unknown"}`;
     for (const userId of currentSettings.slack.allowedUserIds) {
@@ -862,7 +868,7 @@ export async function start(args: string[] = []) {
 
   // Track each job's most recent outcome so state.json can expose lastResult/lastRanAt
   // for crash-recovery + status displays. Resets on daemon restart (in-memory only).
-  const jobLastResult = new Map<string, { result: "ok" | "error" | "skipped"; ranAt: number }>();
+  const jobLastResult = new Map<string, { result: "ok" | "error" | "skipped" | "stopped"; ranAt: number }>();
 
   updateState();
 
@@ -887,10 +893,11 @@ export async function start(args: string[] = []) {
             const restored = await restoreFrontmatter();
             if (restored) console.log(`[${ts()}] Restored frontmatter for job: ${job.name}`);
             jobLastResult.set(job.name, {
-              result: r.exitCode === 0 ? "ok" : "error",
+              result: r.stopped ? "stopped" : r.exitCode === 0 ? "ok" : "error",
               ranAt: Date.now(),
             });
-            if (r.exitCode === 0) {
+            // The user stopped it: that is not a failure to retry.
+            if (r.exitCode === 0 || r.stopped) {
               jobRetryState.delete(job.name);
             } else if (job.retry && job.retry > 0) {
               // Preserve existing state so failCount accumulates correctly across retries.
@@ -907,7 +914,7 @@ export async function start(args: string[] = []) {
               }
             }
             if (job.notify === false) return;
-            if (job.notify === "error" && r.exitCode === 0) return;
+            if (job.notify === "error" && (r.exitCode === 0 || r.stopped)) return;
             forwardToTelegram(job.name, r);
             forwardToDiscord(job.name, r);
           })

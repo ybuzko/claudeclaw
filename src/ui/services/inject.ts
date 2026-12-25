@@ -7,6 +7,7 @@
  *    adapter use this so their wake turns are not echoed to the human's chat.
  *  - `sessionId` response field: the main session id, or `null` if unavailable.
  *  - `usage` response field: per-turn token usage, or `null` when unavailable.
+ *  - `stopped` response field: `true` when the user stopped the turn (`exitCode` 130, no `result`).
  *  - `thread` request field (optional). When set, the turn runs in that thread's queue
  *    and session (the same `tg:<chatId>:<topicId>` keys the Telegram handler uses) instead
  *    of the global session, and `sessionId` is that thread's session id.
@@ -28,10 +29,11 @@ export interface InjectResponse {
   exitCode: number;
   sessionId: string | null;
   usage: TurnUsage | null;
+  stopped?: true;
 }
 
 export interface InjectDeps {
-  run: (message: string, thread?: string) => Promise<{ stdout: string; exitCode: number; usage?: TurnUsage | null }>;
+  run: (message: string, thread?: string) => Promise<{ stdout: string; exitCode: number; usage?: TurnUsage | null; stopped?: boolean }>;
   peekSession: () => Promise<{ sessionId?: string } | null>;
   peekThreadSession: (thread: string) => Promise<{ sessionId?: string } | null>;
   telegram: { token: string; allowedUserIds: number[] };
@@ -79,5 +81,6 @@ export async function handleInject(req: InjectRequest, deps: InjectDeps): Promis
     exitCode: result.exitCode,
     sessionId: session?.sessionId ?? null,
     usage: result.usage ?? null,
+    ...(result.stopped ? { stopped: true as const } : {}),
   };
 }

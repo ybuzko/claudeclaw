@@ -12,7 +12,7 @@
  */
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { join, sep } from "node:path";
-import { listLiveRuns } from "../../liveRuns";
+import { classifyRunKind, listLiveRuns } from "../../liveRuns";
 import { sanitizeProjectSlug } from "../../sessionFiles";
 import { lookupChatTitle, lookupTopicName, readTopicNames, type TopicNamesData } from "../../topicNames";
 import {
@@ -38,6 +38,9 @@ import {
 import { isSessionId, SESSION_ID_RE, type LiveCursor, type LiveRun } from "./liveTypes";
 import { listLongjobs } from "./longjobs";
 import { listTopicSends, type TopicSend } from "./topicSend";
+import { getRunControl } from "../../runControl";
+import { waitingTickets, type Ticket } from "../../turnQueue";
+import { cleanUserPrompt } from "./chatClean";
 
 export type { TopicEvent, TopicMessage } from "./chatTranscript";
 
@@ -56,6 +59,27 @@ export interface TopicRunRef {
   ref: string;
   title: string;
   startedAt: number;
+  /** The page may stop it. */
+  canStop?: boolean;
+  /** It has been told to stop and is ending. */
+  stopping?: boolean;
+}
+
+/** Something that will become a turn in this topic when what is ahead of it is done. */
+export interface WaitingEntry {
+  id: string;
+  /** Not written by a person: it cannot be cancelled. */
+  automatic: boolean;
+  /** Automatic entries: what it is ("Longjob wake", "Heartbeat"). */
+  label?: string;
+  sender?: string;
+  /** What was typed; empty when only something was attached. */
+  text: string;
+  attachments: string[];
+  /** Epoch ms. */
+  at: number;
+  /** Sent from this page: the id the page gave it. */
+  webId?: string;
 }
 
 export interface TopicSummary {
@@ -110,6 +134,8 @@ interface TopicViewState {
   canSend: boolean;
   /** Messages sent from the page lately, with their state. */
   sends: TopicSend[];
+  /** In the order they will run. */
+  waiting: WaitingEntry[];
 }
 
 export interface TopicMessagesResponse extends TopicViewState {
@@ -433,10 +459,42 @@ interface Activity {
 const NO_ACTIVITY: Activity = { runs: [], longjobs: { running: [], finished: [] } };
 
 /** Topic key a live run belongs to. Mirrors how the runner picks a session: thread, else agent, else global. */
-function runTopicKey(run: LiveRun): string | null {
+export function runTopicKey(run: Pick<LiveRun, "threadId" | "agentName">): string | null {
   if (run.threadId) return classifyThreadKey(run.threadId)?.key ?? null;
   if (run.agentName) return AGENT_NAME_RE.test(run.agentName) ? `agent:${run.agentName}` : null;
   return "web";
+}
+
+/**
+ * Discord and Slack turns cannot be stopped from here: their handlers know nothing of a stopped
+ * turn, and their waiting messages carry no writer.
+ */
+function isForeign(name: string | undefined): boolean {
+  return name === "discord" || name === "slack";
+}
+
+/** The run's stop control, if the page may use it. */
+export function stopControlOf(run: LiveRun): ReturnType<typeof getRunControl> {
+  return isForeign(run.name) ? undefined : getRunControl(run.id);
+}
+
+const AUTOMATIC_LABELS: Record<string, string> = { heartbeat: "Heartbeat", inject: "Injected", telegram: "System event" };
+
+function toWaitingEntry(t: Ticket, topicKind: TopicKind): WaitingEntry {
+  const { person, name = "", text, sender, attachments = [], webId } = t.origin;
+  const base = { id: t.id, automatic: !person, at: t.createdAt };
+  if (person) return { ...base, text, attachments, ...(sender ? { sender } : {}), ...(webId ? { webId } : {}) };
+  const cleaned = cleanUserPrompt(text, { sessionKind: topicKind });
+  const kind = classifyRunKind(name, t.place.threadId);
+  const label = kind === "job" ? `Job · ${name}` : (cleaned.label ?? AUTOMATIC_LABELS[kind] ?? "Automatic");
+  return { ...base, label, text: cleaned.text, attachments: cleaned.attachments ?? [] };
+}
+
+/** What waits in a topic, in the order it will run. */
+export function listWaiting(key: string, kind: TopicKind): WaitingEntry[] {
+  return waitingTickets()
+    .filter((t) => !isForeign(t.origin.name) && runTopicKey(t.place) === key)
+    .map((t) => toWaitingEntry(t, kind));
 }
 
 async function collectActivity(now: number, names: TopicNamesData): Promise<Map<string, Activity>> {
@@ -450,7 +508,12 @@ async function collectActivity(now: number, names: TopicNamesData): Promise<Map<
     const key = runTopicKey(run);
     if (!key) continue;
     const entry = toLiveRunEntry(run, names);
-    at(key).runs.push({ ref: entry.ref, title: entry.title, startedAt: run.startedAt });
+    const control = stopControlOf(run);
+    at(key).runs.push({
+      ref: entry.ref, title: entry.title, startedAt: run.startedAt,
+      ...(control ? { canStop: true } : {}),
+      ...(control?.stopping ? { stopping: true } : {}),
+    });
     if (isSessionId(run.sessionId)) at(key).runSession = run.sessionId.toLowerCase();
   }
   try {
@@ -653,6 +716,7 @@ export async function readTopicMessages(
     busy: a.runs.length > 0 || a.longjobs.running.length > 0,
     canSend: opts.sendEnabled === true && isSendable(entry),
     sends: listTopicSends(entry.key),
+    waiting: listWaiting(entry.key, entry.kind),
   };
 
   if (after && sameSession) {

@@ -1538,6 +1538,8 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     var TC_MAX_CHARS = ${MAX_USER_TEXT_CHARS};
     // How long a message may stay unknown to the server before it counts as not sent.
     var TC_LOST_MS = 20000;
+    // How long the outcome of a Stop or a cancel stays on screen.
+    var TC_NOTICE_MS = 12000;
     var TC_PAGE = 30;
     // Empty pages in a row that "load older" follows on its own before it hands control back.
     var TC_AUTO_PAGES = 6;
@@ -1565,6 +1567,9 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
     var tcForm = $("chat-topic-form");
     var tcFormError = $("chat-topic-form-error");
     var tcInput = $("chat-topic-input");
+    var tcTurnBar = $("chat-topic-turnbar");
+    var tcTurnText = $("chat-topic-turn-text");
+    var tcStopBtn = $("chat-topic-stop");
 
     var tcShown = false;
     var tcCurrent = null;
@@ -1997,6 +2002,10 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         // The turn at the end of the chat: its folded activity, and its newest text (the reply, so far).
         turn: { act: null, bubble: null, startedAt: 0 },
         headAct: null, webSeen: new Set(), settled: new Set(), doneSeen: new Map(), outSig: null,
+        // What waits behind the running turn, and the entries this page has already got rid of.
+        waiting: [], dropped: new Set(), cancelling: new Set(),
+        // The Stop pressed here: { ref, answered, cancelled }. And what the page has to say about it.
+        stop: null, notice: null, noticeTimer: null,
       };
       tcView = v;
       if (tcMsgsEl) tcMsgsEl.textContent = "";
@@ -2010,6 +2019,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       tcSetFormError("");
       tcLoadDraft(key);
       tcRenderOutbox(v, []);
+      tcRenderTurn(v);
       tcRenderOlder(v);
       tcRenderStatus(v);
       tcPoll(v);
@@ -2019,6 +2029,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       var v = tcView;
       if (!v) return;
       clearTimeout(v.timer);
+      clearTimeout(v.noticeTimer);
       v.timer = null;
       tcView = null;
       tcShowNewBtn(false);
@@ -2140,6 +2151,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       v.error = "";
       v.runs = liveArr(body.runs);
       v.canSend = body.canSend === true;
+      v.waiting = (Array.isArray(body.waiting) ? body.waiting : []).filter(function(w) { return w && typeof w.id === "string" && !v.dropped.has(w.id); });
       tcApplyMeta(v, body);
       var added = 0;
       var replace = false;
@@ -2164,6 +2176,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         if (v.canSend && tcFocusNext && tcInput) tcInput.focus();
         tcFocusNext = false;
       }
+      tcSyncStop(v);
       tcRenderOlder(v);
       tcRenderStatus(v);
       if (pin) tcScrollBottom();
@@ -2171,7 +2184,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       if (tcOpenKey() === v.key) tcMarkRead(v.key, v.lastTs);
       if (replace && !v.count && v.older) tcLoadOlder(v, true);
       var waiting = tcOutboxOf(v.key).some(function(m) { return m.state === "sending" || m.state === "queued" || m.state === "working"; });
-      tcSchedulePoll(v, body.more === true ? 0 : v.runs.length || waiting ? TC_POLL_BUSY_MS : TC_POLL_MS);
+      tcSchedulePoll(v, body.more === true ? 0 : v.runs.length || v.waiting.length || waiting ? TC_POLL_BUSY_MS : TC_POLL_MS);
     }
 
     function tcLoadOlder(v, auto) {
@@ -2813,6 +2826,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
       tcInput.value = "";
       tcSaveDraft(v.key, "");
       tcSetFormError("");
+      tcNotice(v, "");
       tcSizeInput();
       tcPost(item);
       tcRenderOutbox(v, v.sends || []);
@@ -2889,7 +2903,13 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
           if (at >= v.lastUserTs - 60000) added += tcSettle(v, null, [liveStr(m.error) || "This turn failed."], true);
           return;
         }
-        if (m.state !== "done" || seen) return;
+        if (m.state === "cancelled" || (m.state === "stopped" && seen)) {
+          // Cancelled: its text went back to the message box of the page that cancelled it.
+          v.settled.add(m.id);
+          tcOutboxPut(m.id, null);
+          return;
+        }
+        if ((m.state !== "done" && m.state !== "stopped") || seen) return;
         var notices = Array.isArray(m.notices) ? m.notices.filter(function(t) { return typeof t === "string" && t; }) : [];
         if (!notices.length) {
           // Handled, but not in this transcript (yet). Something newer in it means the message
@@ -2904,7 +2924,8 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
           var polls = (v.doneSeen.get(m.id) || 0) + 1;
           v.doneSeen.set(m.id, polls);
           if (polls < 3) return;
-          if (liveStr(m.reply)) notices = [m.reply];
+          if (m.state === "stopped") notices = ["Stopped."];
+          else if (liveStr(m.reply)) notices = [m.reply];
         }
         v.settled.add(m.id);
         tcOutboxPut(m.id, null);
@@ -2914,7 +2935,7 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         if (v.webSeen.has(m.id) || v.settled.has(m.id)) { tcOutboxPut(m.id, null); return; }
         if (known.has(m.id)) { tcTakeState(m.id, known.get(m.id)); return; }
         if (m.state === "failed" || m.state === "busy" || tcPosting.has(m.id)) return;
-        if (m.state === "done") tcOutboxPut(m.id, null);
+        if (m.state === "done" || m.state === "stopped" || m.state === "cancelled") tcOutboxPut(m.id, null);
         else if (Date.now() - m.at > TC_LOST_MS) {
           tcOutboxPut(m.id, { state: "failed", error: "The server no longer knows this message. Check the chat before sending it again.", unsure: true });
         }
@@ -2945,18 +2966,26 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         return !ids.has(m.id) && !v.webSeen.has(m.id) && (m.state === "sending" || m.state === "queued" || m.state === "working");
       }).map(function(m) { return { id: m.id, key: v.key, text: liveStr(m.text), at: liveNum(m.createdAt) || 0, state: m.state }; }))
         .filter(function(m) { return !v.webSeen.has(m.id) && !v.settled.has(m.id); });
-      var sig = JSON.stringify(list);
+      // A message that waits on the server is shown in its place in the queue. One the server has
+      // not taken yet can only come after that.
+      var queued = new Set(v.waiting.map(function(w) { return w.webId; }).filter(Boolean));
+      list = list.filter(function(m) { return !queued.has(m.id) && m.state !== "cancelled"; });
+      var rows = list.filter(function(m) { return m.state !== "sending"; })
+        .concat(v.waiting.map(function(w) { return { wait: w, busy: v.cancelling.has(w.id) }; }))
+        .concat(list.filter(function(m) { return m.state === "sending"; }));
+      var sig = JSON.stringify(rows);
       if (sig === v.outSig) return;
       v.outSig = sig;
       tcOutboxEl.textContent = "";
-      tcOutboxEl.hidden = !list.length;
-      list.forEach(function(m) {
+      tcOutboxEl.hidden = !rows.length;
+      rows.forEach(function(m) {
+        if (m.wait) { tcOutboxEl.appendChild(tcWaitingRow(v, m.wait, m.busy)); return; }
         var row = tcRenderMsg({ role: "user", text: m.text, ts: m.at });
         row.classList.add("tc-msg-out");
         var bad = m.state === "failed" || m.state === "busy";
         row.classList.toggle("tc-msg-unsent", bad);
         var line = liveEl("div", "tc-out-state");
-        var words = { sending: "sending…", queued: "queued", working: "working…", done: "sent" };
+        var words = { sending: "sending…", queued: "queued", working: "working…", done: "sent", stopped: "stopped" };
         line.appendChild(liveEl("span", "tc-out-text", bad ? (m.unsure || m.accepted ? "" : "Not sent. ") + (m.error || "") : words[m.state] || m.state));
         if (bad) {
           [["Try again", function() { tcRetry(m); }], ["Edit", function() { tcEditAgain(m); }], ["Discard", function() { tcOutboxPut(m.id, null); tcRenderOutbox(v, v.sends || []); }]].forEach(function(b) {
@@ -2969,8 +2998,184 @@ export const pageScript = String.raw`    // --- Token management (Task 1.1) ---
         row.appendChild(line);
         tcOutboxEl.appendChild(row);
       });
-      if (list.length && tcStatusEl) tcRenderStatus(v);
+      if (rows.length && tcStatusEl) tcRenderStatus(v);
     }
+
+    // ── Chats: stopping the turn, cancelling what waits ──
+
+    function tcWaitingRow(v, w, busy) {
+      var row = tcRenderMsg({
+        role: w.automatic === true ? "injected" : "user", label: w.label, sender: w.sender,
+        text: w.text, ts: w.at, attachments: Array.isArray(w.attachments) ? w.attachments : [],
+      });
+      row.classList.add("tc-msg-out");
+      row.classList.add("tc-msg-waiting");
+      var line = liveEl("div", "tc-out-state");
+      line.appendChild(liveEl("span", "tc-out-text", busy ? "cancelling…" : w.automatic === true ? "queued, automatic" : "queued"));
+      if (w.automatic !== true) {
+        var btn = liveEl("button", "tc-out-cancel", "✕");
+        btn.type = "button";
+        btn.title = "Cancel this message";
+        btn.setAttribute("aria-label", "Cancel this message");
+        btn.disabled = busy;
+        btn.addEventListener("click", function() { tcCancel(v, w); });
+        line.appendChild(btn);
+      }
+      row.appendChild(line);
+      return row;
+    }
+
+    function tcNotice(v, text, bad) {
+      clearTimeout(v.noticeTimer);
+      v.notice = text ? { text: text, bad: bad === true } : null;
+      if (text) v.noticeTimer = setTimeout(function() { v.notice = null; tcRenderTurn(v); }, TC_NOTICE_MS);
+      tcRenderTurn(v);
+    }
+
+    function tcStoppable(v) {
+      return v.runs.find(function(r) { return r.canStop === true && typeof r.ref === "string"; }) || null;
+    }
+
+    function tcRenderTurn(v) {
+      if (v !== tcView || !tcTurnBar || !tcTurnText || !tcStopBtn) return;
+      var run = tcStoppable(v);
+      var stopping = !!v.stop || !!(run && run.stopping === true);
+      var text = v.notice ? v.notice.text : stopping ? "Stopping…" : run ? "Working…" : "";
+      var pin = tcNearBottom();
+      if (tcTurnText.textContent !== text) tcTurnText.textContent = text;
+      tcTurnText.classList.toggle("tc-turn-bad", !!(v.notice && v.notice.bad));
+      tcStopBtn.hidden = !run && !v.stop;
+      tcStopBtn.disabled = stopping;
+      tcTurnBar.hidden = !text && tcStopBtn.hidden;
+      if (pin && v.loaded) tcScrollBottom();
+    }
+
+    // Posts until the server answers: it recognises the id, so asking again does nothing twice.
+    function tcControl(path, body, onWait, done) {
+      var payload = JSON.stringify(Object.assign({ id: tcNewId() }, body));
+      var tries = 0;
+      function go() {
+        fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: payload })
+          .then(function(res) {
+            return res.json().catch(function() { return null; }).then(function(answer) {
+              if (res.status === 200 && answer && answer.ok === true) return { answer: answer };
+              if (res.status === 401) return { error: "This page is no longer signed in." };
+              if (res.status < 500 && answer && typeof answer.error === "string") return { error: "Not possible: " + answer.error + "." };
+              throw new Error("HTTP " + res.status);
+            });
+          })
+          .then(function(got) { done(got.answer || null, got.error || ""); }, function() {
+            tries += 1;
+            onWait();
+            setTimeout(go, Math.min(1000 * Math.pow(2, tries - 1), 15000));
+          });
+      }
+      go();
+    }
+
+    // The owner's words go above what is being written, also when another chat is open by now.
+    function tcReturnTexts(key, answer) {
+      var texts = Array.isArray(answer.texts) ? answer.texts.filter(function(t) { return typeof t === "string" && t; }) : [];
+      if (!texts.length) return;
+      function above(old) { return texts.join("\n\n") + (old.trim() ? "\n\n" + old : ""); }
+      if (key === "web") {
+        // The global session's message box is the one of the web chat.
+        if (chatInput) { chatInput.value = above(chatInput.value); autoResizeChatInput(); }
+        return;
+      }
+      var open = tcView && tcView.key === key && tcInput;
+      var drafts = tcStoreGet("drafts") || {};
+      var text = above(open ? tcInput.value : Object.hasOwn(drafts, key) ? liveStr(drafts[key]) : "");
+      tcSaveDraft(key, text);
+      if (!open) return;
+      tcInput.value = text;
+      tcSizeInput();
+    }
+
+    // These wait no longer, whatever an answer that is still on its way says.
+    function tcDropWaiting(v, gone) {
+      v.waiting = v.waiting.filter(function(w) {
+        if (!gone(w)) return true;
+        v.dropped.add(w.id);
+        if (w.webId) { v.settled.add(w.webId); tcOutboxPut(w.webId, null); }
+        return false;
+      });
+      if (v === tcView) tcRenderOutbox(v, v.sends || []);
+    }
+
+    function tcRefresh(v) {
+      if (v === tcView && !v.busy) tcSchedulePoll(v, 0);
+    }
+
+    function tcStop() {
+      var v = tcView;
+      var run = v && tcStoppable(v);
+      if (!run || v.stop || run.stopping === true) return;
+      var stop = v.stop = { ref: run.ref, answered: false, cancelled: 0 };
+      tcNotice(v, "");
+      tcControl("/api/topics/stop", { key: v.key, run: run.ref }, function() {
+        tcNotice(v, "No answer from the server. Trying again…", true);
+      }, function(answer, error) {
+        if (!answer || answer.result === "ended") {
+          v.stop = null;
+          v.runs = v.runs.filter(function(r) { return r.ref !== run.ref; });
+          tcNotice(v, error || "That turn had already ended. Nothing was stopped or cancelled.", !!error);
+          tcRefresh(v);
+          return;
+        }
+        stop.answered = true;
+        stop.cancelled = liveNum(answer.cancelled) || 0;
+        tcReturnTexts(v.key, answer);
+        if (answer.result === "stopping") tcDropWaiting(v, function(w) { return w.automatic !== true; });
+        tcNotice(v, "");
+        tcSyncStop(v);
+        tcRefresh(v);
+      });
+    }
+
+    // The run a Stop was for is gone from the topic: it has stopped.
+    function tcSyncStop(v) {
+      var stop = v.stop;
+      if (stop && stop.answered && !v.runs.some(function(r) { return r.ref === stop.ref; })) {
+        v.stop = null;
+        tcNotice(v, "Stopped." + (stop.cancelled ? " " + stop.cancelled + (stop.cancelled === 1 ? " waiting message" : " waiting messages") + " cancelled." : ""));
+        return;
+      }
+      tcRenderTurn(v);
+    }
+
+    function tcCancel(v, w) {
+      if (v.cancelling.has(w.id)) return;
+      v.cancelling.add(w.id);
+      tcRenderOutbox(v, v.sends || []);
+      tcControl("/api/topics/cancel", { key: v.key, entry: w.id }, function() {
+        tcNotice(v, "No answer from the server. Trying again…", true);
+      }, function(answer, error) {
+        v.cancelling.delete(w.id);
+        if (!answer) {
+          tcNotice(v, error, true);
+          if (v === tcView) tcRenderOutbox(v, v.sends || []);
+          return;
+        }
+        if (answer.result === "cancelled") {
+          tcReturnTexts(v.key, answer);
+          tcDropWaiting(v, function(x) { return x.id === w.id; });
+          tcNotice(v, "Cancelled.");
+        } else if (answer.result === "started" && typeof answer.run === "string") {
+          v.waiting = v.waiting.filter(function(x) { return x.id !== w.id; });
+          if (!v.runs.some(function(r) { return r.ref === answer.run; })) v.runs = [{ ref: answer.run, startedAt: tcNow(), canStop: true }];
+          tcRenderOutbox(v, v.sends || []);
+          tcNotice(v, "Too late to cancel: this message has just started. You can stop it.");
+        } else {
+          v.waiting = v.waiting.filter(function(x) { return x.id !== w.id; });
+          tcRenderOutbox(v, v.sends || []);
+          tcNotice(v, "This message is no longer waiting.");
+        }
+        tcRefresh(v);
+      });
+    }
+
+    if (tcStopBtn) tcStopBtn.addEventListener("click", tcStop);
 
     function tcFmtTime(ts) {
       var n = liveNum(ts);

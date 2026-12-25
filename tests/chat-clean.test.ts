@@ -3,6 +3,7 @@
  * user's message comes off, what the user typed stays (even when it looks like a wrapper),
  * and turns nobody typed are classified as injected / system / hidden.
  */
+import { INTERRUPTED_LINE } from "../src/interrupted";
 import { describe, expect, test } from "bun:test";
 import { cleanAssistantText, cleanUserPrompt, previewLine, userContentToRaw } from "../src/ui/services/chatClean";
 import { wrapUntrusted } from "../src/prompt-safety";
@@ -375,6 +376,17 @@ describe("cleanUserPrompt: injected, system, hidden", () => {
     expect(cleanUserPrompt("anything at all", { isCompactSummary: true }).text).toBe("Context compacted");
   });
 
+  test("a stopped turn is marked as stopped; the note in the next prompt is not the user's words", () => {
+    for (const raw of ["[Request interrupted by user]", "[Request interrupted by user for tool use]"]) {
+      expect(cleanUserPrompt(raw, TG)).toEqual({ role: "system", text: "Stopped" });
+    }
+    const prompt = tgPrompt([`Message: ${wrapUntrusted("user-message", "go on")}`]);
+    expect(cleanUserPrompt(`${INTERRUPTED_LINE}\n${prompt}`, TG)).toEqual(cleanUserPrompt(prompt, TG));
+    expect(cleanUserPrompt(`${INTERRUPTED_LINE}\nlongjob wake: x`, TG).label).toBe("Longjob wake");
+    // Typed by a person, further down, it is just text.
+    expect(cleanUserPrompt(tgPrompt([`Message: ${wrapUntrusted("user-message", INTERRUPTED_LINE)}`]), TG).text).toBe(INTERRUPTED_LINE);
+  });
+
   test("meta and harness noise are hidden", () => {
     expect(cleanUserPrompt("Continue from where you left off.", { ...TG, isMeta: true }).role).toBe("hidden");
     expect(cleanUserPrompt(tgPrompt([`Message: ${wrapUntrusted("user-message", "x")}`]), { isMeta: true }).role).toBe("hidden");
@@ -384,8 +396,6 @@ describe("cleanUserPrompt: injected, system, hidden", () => {
       "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>",
       "Base directory for this skill: /tmp/claude-1000/skills/x\n\n# Skill",
       "[Image: original 4000x3000, displayed at 2000x1500. Multiply coordinates by 2.]",
-      "[Request interrupted by user]",
-      "[Request interrupted by user for tool use]",
       "<system-reminder>\nonly a reminder\n</system-reminder>",
       "",
       "   \n",

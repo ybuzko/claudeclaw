@@ -1,6 +1,6 @@
 /**
  * Messages sent to a Telegram topic from the web page: validation, duplicate protection and the
- * state the page shows (sending, queued, working, done, busy, failed).
+ * state the page shows (sending, queued, working, done, busy, failed, stopped, cancelled).
  *
  * Nothing here talks to Telegram or runs an agent. `deliver` does both: the daemon passes
  * `deliverWebMessage` from src/commands/telegram.ts, i.e. the Telegram message handler itself.
@@ -8,7 +8,7 @@
 
 import { MAX_USER_TEXT_CHARS } from "../../prompt-safety";
 
-export type SendState = "sending" | "queued" | "working" | "done" | "busy" | "failed";
+export type SendState = "sending" | "queued" | "working" | "done" | "busy" | "failed" | "stopped" | "cancelled";
 
 export interface TopicSend {
   /** Made up by the page (a UUID). Also written into the prompt, so the transcript shows the message landed. */
@@ -18,7 +18,7 @@ export interface TopicSend {
   createdAt: number;
   /** busy / failed: why, for the person who typed it. */
   error?: string;
-  /** The message was accepted, so it is in the Telegram topic even if the turn failed later. */
+  /** The message was accepted, so it is in the Telegram topic even if the turn failed or was stopped later. */
   accepted?: boolean;
   /** What the bot said outside the agent's session: answers to commands. */
   notices: string[];
@@ -76,7 +76,7 @@ interface SendRecord {
 const records = new Map<string, SendRecord>();
 
 function isFinal(state: SendState): boolean {
-  return state === "done" || state === "busy" || state === "failed";
+  return state !== "sending" && state !== "queued" && state !== "working";
 }
 
 function prune(now: number): void {
@@ -105,7 +105,7 @@ function answer(record: SendRecord, duplicate: boolean): SendResult {
   const extra = duplicate ? { duplicate: true } : {};
   if (send.state === "busy") return { status: 409, body: { ok: false, ...extra, error: send.error, send } };
   if (send.state === "failed") return { status: 502, body: { ok: false, ...extra, error: send.error, send } };
-  return { status: send.state === "done" ? 200 : 202, body: { ok: true, ...extra, send } };
+  return { status: isFinal(send.state) ? 200 : 202, body: { ok: true, ...extra, send } };
 }
 
 /** POST /api/topics/send. `body` is the parsed request: `{ key, id, text }`. */
