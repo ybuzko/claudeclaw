@@ -43,7 +43,7 @@ export interface WebChat {
   send(body: unknown, headers?: Record<string, string>): Promise<{ status: number; body: any }>;
   /** Everything the bot asked of Telegram, optionally one method. */
   calls(method?: string): Promise<{ method: string; body: any; at: number }[]>;
-  control(name: "refuse" | "delay" | "incoming", body: string | object): Promise<void>;
+  control(name: "refuse" | "delay" | "incoming" | "reload", body: string | object): Promise<void>;
   /** Prompts the (fake) claude was started with. */
   prompts(): { prompt: string; session: string; model: string | null }[];
   release(): void;

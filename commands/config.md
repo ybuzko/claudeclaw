@@ -301,6 +301,7 @@ Location: `.claude/claudeclaw/settings.json`
 | `heartbeat.forwardToTelegram`      | boolean | Forward heartbeat output to Telegram (`false` suppresses `HEARTBEAT_OK`) |
 | `telegram.token`           | string     | Bot token from @BotFather                      |
 | `telegram.allowedUserIds`  | number[]   | Telegram user IDs allowed to interact          |
+| `telegram.chatAllowedUserIds` | object  | Extra people per group: `{ "<chatId>": [<userId>, ...] }`. They may talk to the bot in that group only, never in private chats, and cannot use slash commands |
 | `security.level`           | string     | `locked` \| `strict` \| `moderate` \| `unrestricted` |
 | `security.allowedTools`    | string[]   | Extra tools to allow                           |
 | `security.disallowedTools` | string[]   | Tools to block                                 |

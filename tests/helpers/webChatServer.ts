@@ -10,7 +10,7 @@ const WEB_PORT = Number(process.env.TEST_WEB_PORT);
 const TOKEN = process.env.TEST_WEB_TOKEN!;
 if (!process.cwd().startsWith(process.env.TEST_SCRATCH!)) throw new Error("not in the scratch directory");
 
-const updates: { update_id: number; message?: unknown; callback_query?: unknown }[] = [];
+const updates: { update_id: number; message?: unknown; callback_query?: unknown; my_chat_member?: unknown }[] = [];
 const api: { method: string; body: any; at: number }[] = [];
 let nextId = 1000;
 let refuse = "";
@@ -27,10 +27,18 @@ const telegram = Bun.serve({
     if (path === "/refuse") { refuse = await req.text(); return new Response("ok"); }
     if (path === "/delay") { delayMs = Number(await req.text()); return new Response("ok"); }
     if (path === "/incoming") {
-      const sent = (await req.json()) as { callback_query?: unknown };
+      const sent = (await req.json()) as { callback_query?: unknown; my_chat_member?: unknown };
       if (sent.callback_query) updates.push({ update_id: updates.length + 1, callback_query: sent.callback_query });
+      else if (sent.my_chat_member) updates.push({ update_id: updates.length + 1, my_chat_member: sent.my_chat_member });
       else updates.push({ update_id: updates.length + 1, message: { message_id: nextId++, date: Math.floor(Date.now() / 1000), ...sent } });
       return new Response("ok");
+    }
+    if (path === "/reload") { await reloadSettings(); return new Response("ok"); }
+    // The secretary service; only message 555 is one of its alerts.
+    if (path.startsWith("/secretary/")) {
+      api.push({ method: "secretary", body: { path: path.slice("/secretary".length) }, at: Date.now() });
+      if (path.includes("/pending/") && !path.endsWith("/555")) return Response.json(null, { status: 404 });
+      return Response.json({ ok: true, id: "abcdef01" });
     }
     // The Bot API.
     const method = path.split("/").pop()!;
@@ -61,12 +69,14 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = ((input: any, init?: any) => {
   const url = new URL(typeof input === "string" ? input : (input.url ?? String(input)));
   if (url.hostname === "api.telegram.org") return realFetch(`http://127.0.0.1:${telegram.port}${url.pathname}`, init);
+  // The secretary's fixed port: a real one may be running on this machine.
+  if (url.hostname === "127.0.0.1" && url.port === "9999") return realFetch(`http://127.0.0.1:${telegram.port}/secretary${url.pathname}`, init);
   if (url.hostname === "127.0.0.1") return realFetch(input, init);
   appendFileSync(join(process.cwd(), "blocked.log"), url.host + "\n");
   return Promise.reject(new Error("blocked by the test: " + url.host));
 }) as typeof fetch;
 
-const { loadSettings, getSettings } = await import("../../src/config");
+const { loadSettings, reloadSettings, getSettings } = await import("../../src/config");
 await loadSettings();
 const { startPolling, deliverWebMessage } = await import("../../src/commands/telegram");
 const { startWebUi } = await import("../../src/ui/server");
