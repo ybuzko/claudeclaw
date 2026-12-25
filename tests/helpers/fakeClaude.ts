@@ -4,6 +4,8 @@
  * matching stream-json. The prompt picks the behaviour:
  *   "wait"  hold the turn (after its first tool call) until the file `release` exists in the cwd
  *   "boom"  exit with an error before anything is written
+ *   "say:a~b/c"  no tool calls: message "ab" arrives in two parts, then message "c", which is the
+ *           result. Parts are URI-encoded. "mute:c" gives the result without streaming it.
  * FAKE_STEP_MS pauses between the steps, for watching a turn stream in a browser.
  */
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
@@ -44,6 +46,20 @@ const tool = async (name: string, input: unknown, result: string) => {
 
 out({ type: "system", subtype: "init", session_id: session });
 write("user", { role: "user", content: prompt });
+const scripted = /\b(say|mute):([^\s\]<]*)/.exec(prompt);
+if (scripted) {
+  let text = "";
+  for (const [i, parts] of scripted[2].split("/").entries()) {
+    text = "";
+    for (const part of parts.split("~")) {
+      text += decodeURIComponent(part);
+      if (scripted[1] === "say") assistant({ type: "text", text }, `msg_${session}_${i}`);
+      await Bun.sleep(60);
+    }
+  }
+  out({ type: "result", subtype: "success", is_error: false, result: text, session_id: session, usage: { input_tokens: 1, output_tokens: 1 } });
+  process.exit(0);
+}
 await step();
 assistant({ type: "thinking", thinking: "The question is short, so a quick look at the files is enough.", signature: "x" });
 await step();
