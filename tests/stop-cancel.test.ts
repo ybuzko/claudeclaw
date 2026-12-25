@@ -201,6 +201,11 @@ describe("stop and cancel", () => {
     expect(await cancel(album.id)).toMatchObject({ result: "cancelled", texts: ["look"] });
     await until("the reply", async () => (await chat.calls("sendMessage")).some((c) => c.body.reply_parameters?.message_id === 701));
 
+    // The caption may sit on a later photo of the album.
+    for (const id of [705, 706]) await incoming({ message_id: id, media_group_id: "late", photo: [{ file_id: "p" + id, width: 9, height: 9 }], ...(id === 706 ? { caption: "late caption" } : {}) });
+    const late = await until("the caption", async () => (await view()).waiting.find((w: any) => w.text === "late caption"));
+    expect(await cancel(late.id)).toMatchObject({ result: "cancelled", texts: ["late caption"] });
+
     await queueOn();
     await busyTurn();
     await incoming({ message_id: 702, voice: { file_id: "v" } });

@@ -125,4 +125,3 @@ export function closeRunControl(runId: string): void {
 export function getRunControl(runId: string): RunControl | undefined {
   return controls.get(runId);
 }
-

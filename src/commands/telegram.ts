@@ -1746,7 +1746,7 @@ function dispatchIncoming(m: TelegramMessage): void {
     if (album) {
       album.items.push(m);
       const merged = mergeAlbum(album.items);
-      if (album.ticket) Object.assign(album.ticket.origin, { text: merged.caption ?? merged.text ?? "", attachments: describeAttachments(merged) });
+      if (album.ticket) Object.assign(album.ticket.origin, { text: merged.caption ?? merged.text ?? "", typed: Boolean(merged.caption ?? merged.text), attachments: describeAttachments(merged) });
       else album.ticket = ticketFor(merged); // e.g. only the captioned item mentions the bot
       clearTimeout(album.timer);
       album.timer = setTimeout(() => flushAlbum(akey), ALBUM_WAIT_MS);
